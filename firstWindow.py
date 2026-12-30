@@ -1,5 +1,4 @@
 import sys
-from typing import TypeVar
 from sqlalchemy.exc import SQLAlchemyError
 from data_sync import AcademicDataWatcher, capture_view_state
 
@@ -20,7 +19,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMessageBox,
-    QScrollArea,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -45,18 +43,10 @@ from styles import APP_STYLE, SIDEBAR_STYLE, SECONDARY, MUTED
 from database import init_db
 from overview_page import create_overview_page
 from academic_data_page import create_academic_data_page
-from course_data_page import CourseDataPage
-from course_offering_data_page import CourseOfferingDataPage
-from department_batch_setup_page import DepartmentBatchSetupPage
 from generate_page import create_generate_page
-from room_data_page import RoomDataPage
 from routines_page import create_routines_page
-from teacher_data_page import TeacherDataPage
 from teacher_auth import ROLE_ADMIN
 from teacher_auth_page import create_teacher_auth_page
-
-
-AcademicPage = TypeVar('AcademicPage', bound=QWidget)
 
 
 class MainWindow(QWidget):
@@ -67,7 +57,7 @@ class MainWindow(QWidget):
         super().__init__()
         from theme_manager import install_theme
         self.theme_manager = install_theme()
-        install_responsive_ui()
+        responsive_ui = install_responsive_ui()
         # Ensure per-user data directory exists
         self.data_dir = get_data_dir()
         # Initialize and migrate database schema if needed
@@ -95,7 +85,7 @@ class MainWindow(QWidget):
         self._database_watcher = AcademicDataWatcher(self)
         self._database_watcher.changed.connect(self._on_database_changed)
         prepare_page(self)
-        getattr(app, '_responsive_ui').fonts_changed.connect(self._sync_sidebar_width)
+        responsive_ui.fonts_changed.connect(self._sync_sidebar_width)
         self._sync_sidebar_width()
         fit_dialog(self)
 
@@ -403,7 +393,8 @@ class MainWindow(QWidget):
         self._sidebar_credit.setVisible(not collapsed)
         self._sidebar_version.setVisible(not collapsed)
         self._sidebar_compact_footer.setVisible(collapsed)
-        self._sidebar_footer_layout.setContentsMargins(8 if collapsed else 12, 0, 8 if collapsed else 12, 16)
+        margin = 8 if collapsed else 12
+        self._sidebar_footer_layout.setContentsMargins(margin, 0, margin, 16)
 
         self._sidebar_icon.setIconSize(QSize(36,36) if collapsed else QSize(48,48))
         self._sidebar_icon.setToolTip('Expand sidebar' if collapsed else APP_NAME)
@@ -490,15 +481,6 @@ class MainWindow(QWidget):
             self.overview_page.refresh_dashboard_data()
             self.routines_page.refresh_routines()
 
-    def _academic_page(self, index: int, page_type: type[AcademicPage]) -> AcademicPage:
-        scroll = self.academic_data_page.tabs.widget(index)
-        if not isinstance(scroll, QScrollArea):
-            raise RuntimeError(f"Academic tab {index} must contain a scroll area.")
-        page = scroll.widget()
-        if not isinstance(page, page_type):
-            raise RuntimeError(f"Academic tab {index} must contain {page_type.__name__}.")
-        return page
-
     def _sync_academic_data(self, kind='all'):
         """Reload dependent caches after a successful academic-data commit."""
         if not self._can_access_page(1):
@@ -516,18 +498,17 @@ class MainWindow(QWidget):
         token = watcher.capture_token() if watcher else None
         restore = capture_view_state(self)
         try:
+            academic = self.academic_data_page
             if kind in ('structure', 'all'):
-                for index, page_type, loader in (
-                    (1, TeacherDataPage, 'load_teachers'),
-                    (2, CourseDataPage, 'load_courses'),
-                    (4, RoomDataPage, 'load_rooms'),
-                ):
-                    page = self._academic_page(index, page_type)
-                    page.load_departments()
-                    getattr(page, loader)()
+                academic.teacher_page.load_departments()
+                academic.teacher_page.load_teachers()
+                academic.course_page.load_departments()
+                academic.course_page.load_courses()
+                academic.room_page.load_departments()
+                academic.room_page.load_rooms()
             if kind == 'all':
-                self._academic_page(0, DepartmentBatchSetupPage).load_all_data()
-            offering_page = self._academic_page(3, CourseOfferingDataPage)
+                academic.setup_page.load_all_data()
+            offering_page = academic.offering_page
             offering_page.load_reference_data()
             offering_page.load_semester_options()
             offering_page.load_offerings()
@@ -575,18 +556,17 @@ class MainWindow(QWidget):
         if teacher is None or teacher.role != ROLE_ADMIN:
             # Discard admin-only browse snapshots before another role can see
             # any retained filter options. Login/Profile/About have no filters.
-            for index, page_type in (
-                (1, TeacherDataPage), (2, CourseDataPage),
-                (3, CourseOfferingDataPage), (4, RoomDataPage),
+            academic = self.academic_data_page
+            for toolbar in (
+                academic.teacher_page.directory.filters,
+                academic.course_page.directory.filters,
+                academic.offering_page.directory.filters,
+                academic.room_page.directory.filters,
+                academic.setup_page.hierarchy.filters,
+                self.generate_page.plan_filters,
+                self.generate_page.grid.filters,
+                self.generate_page.shelf.filters,
             ):
-                page = self._academic_page(index, page_type)
-                directory = getattr(page, 'directory', None)
-                if directory is not None:
-                    directory.filters.set_records([])
-                    directory.filters.clear()
-            hierarchy = getattr(self._academic_page(0, DepartmentBatchSetupPage), 'hierarchy')
-            for toolbar in (hierarchy.filters,self.generate_page.plan_filters,
-                            self.generate_page.grid.filters,self.generate_page.shelf.filters):
                 toolbar.set_records([])
                 toolbar.clear()
         self.sidebar_avatar.setVisible(teacher is not None)

@@ -36,6 +36,7 @@ from styles import (
 
 class TeacherDataPage(QWidget):
     teachers_changed = Signal()
+    directory: DirectoryController
 
     def __init__(self):
         super().__init__()
@@ -467,5 +468,5 @@ class TeacherDataPage(QWidget):
             self.directory.finish_save()
 
 
-def create_teacher_data_page() -> QWidget:
+def create_teacher_data_page() -> TeacherDataPage:
     return TeacherDataPage()

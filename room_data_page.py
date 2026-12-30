@@ -37,6 +37,7 @@ from styles import (
 
 class RoomDataPage(QWidget):
     rooms_changed = Signal()
+    directory: DirectoryController
 
     def __init__(self):
         super().__init__()
@@ -388,5 +389,5 @@ class RoomDataPage(QWidget):
             self.directory.finish_save()
 
 
-def create_room_data_page() -> QWidget:
+def create_room_data_page() -> RoomDataPage:
     return RoomDataPage()

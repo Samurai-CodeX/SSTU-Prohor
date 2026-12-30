@@ -142,6 +142,7 @@ class DepartmentBatchSetupPage(QWidget):
     """
 
     structure_changed = Signal()
+    hierarchy: AcademicHierarchy
 
     def __init__(self):
         super().__init__()
@@ -1143,5 +1144,5 @@ class DepartmentBatchSetupPage(QWidget):
             self.hierarchy.close_editor()
 
 
-def create_department_batch_setup_page() -> QWidget:
+def create_department_batch_setup_page() -> DepartmentBatchSetupPage:
     return DepartmentBatchSetupPage()

@@ -602,10 +602,15 @@ class _ResponsiveApplication(QObject):
         self.fonts_changed.emit()
 
 
-def install_responsive_ui():
+def install_responsive_ui() -> _ResponsiveApplication:
     app = QApplication.instance()
-    if not hasattr(app, "_responsive_ui"):
+    if not isinstance(app, QApplication):
+        raise RuntimeError("Create a QApplication before installing the responsive UI")
+    controller = getattr(app, "_responsive_ui", None)
+    if controller is None:
         font_scale()
-        app._responsive_ui = _ResponsiveApplication(app)
-        app.installEventFilter(app._responsive_ui)
+        controller = _ResponsiveApplication(app)
+        setattr(app, "_responsive_ui", controller)
+        app.installEventFilter(controller)
         scale_fonts(app)
+    return controller

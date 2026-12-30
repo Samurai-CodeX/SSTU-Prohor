@@ -625,5 +625,5 @@ class CourseDataPage(QWidget):
             self.directory.finish_save()
 
 
-def create_course_data_page() -> QWidget:
+def create_course_data_page() -> CourseDataPage:
     return CourseDataPage()

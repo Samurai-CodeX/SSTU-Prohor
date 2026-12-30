@@ -82,31 +82,18 @@ class AcademicDataPage(QWidget):
         self.tabs.setIconSize(QSize(24,24))
 
         self.schedule_settings_page = create_schedule_settings_page()
+        self.setup_page = create_department_batch_setup_page()
+        self.teacher_page = create_teacher_data_page()
+        self.course_page = create_course_data_page()
+        self.offering_page = create_course_offering_data_page()
+        self.room_page = create_room_data_page()
         pages = [
-            (
-                create_department_batch_setup_page(),
-                "Department && Batch Setup",
-            ),
-            (
-                create_teacher_data_page(),
-                "Teachers",
-            ),
-            (
-                create_course_data_page(),
-                "Courses",
-            ),
-            (
-                create_course_offering_data_page(),
-                "Offerings",
-            ),
-            (
-                create_room_data_page(),
-                "Rooms",
-            ),
-            (
-                self.schedule_settings_page,
-                "Schedule",
-            ),
+            (self.setup_page, "Department && Batch Setup"),
+            (self.teacher_page, "Teachers"),
+            (self.course_page, "Courses"),
+            (self.offering_page, "Offerings"),
+            (self.room_page, "Rooms"),
+            (self.schedule_settings_page, "Schedule"),
         ]
 
         for page, label in pages:

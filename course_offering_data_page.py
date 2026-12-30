@@ -50,6 +50,7 @@ INFO_STYLE = """
 
 class CourseOfferingDataPage(QWidget):
     offerings_changed = Signal()
+    directory: DirectoryController
 
     def __init__(self):
         super().__init__()
@@ -789,5 +790,5 @@ class CourseOfferingDataPage(QWidget):
             self.directory.finish_save()
 
 
-def create_course_offering_data_page() -> QWidget:
+def create_course_offering_data_page() -> CourseOfferingDataPage:
     return CourseOfferingDataPage()
