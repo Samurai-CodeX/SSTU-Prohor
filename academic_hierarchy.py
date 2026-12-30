@@ -1,17 +1,19 @@
 """Department/batch hierarchy and contextual editors over the existing setup page."""
 from ui_components import IconLabel
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QSizePolicy, QTabBar, QVBoxLayout, QWidget,
+    QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QScrollArea, QSizePolicy, QTabBar, QVBoxLayout, QWidget,
 )
 
 from responsive_ui import CardLayout, ContentStack, ResponsiveRow, WrappingLabel, prepare_page
+from config import ASSETS_DIR
 from styles import (
-    ACCENT, BORDER, DESCRIPTION_STYLE, SECTION_TITLE_STYLE,
-    PRIMARY_BUTTON_STYLE, SECONDARY_BUTTON_STYLE, SECONDARY, TEXT,
+    ACCENT, BORDER, DANGER_BUTTON_STYLE, DESCRIPTION_STYLE, SECTION_TITLE_STYLE,
+    PRIMARY_BUTTON_STYLE, SECONDARY_BUTTON_STYLE, SECONDARY, TEXT, theme_name,
 )
 from ui_components import action_button, badge, icon_button, outline_icon
+from row_selection import filter_rows
 from filter_toolbar import FilterToolbar
 from filter_records import DEPARTMENT, BATCH, SEMESTER, structure_records
 
@@ -194,7 +196,14 @@ class AcademicHierarchy(QWidget):
         self.add_department.setStyleSheet(PRIMARY_BUTTON_STYLE.replace('font-size: 13px','font-size: 16px'))
         self.add_department.setMinimumHeight(42)
         self.add_department.clicked.connect(lambda:self.open_editor('department'))
-        layout.addWidget(self.add_department,0,Qt.AlignmentFlag.AlignRight)
+        self.checkboxes = {}
+        self.delete_button = action_button("Delete Selected")
+        self.delete_button.setStyleSheet(DANGER_BUTTON_STYLE)
+        self.delete_button.clicked.connect(self.delete_checked)
+        actions = ResponsiveRow()
+        actions.addWidget(self.delete_button)
+        actions.addWidget(self.add_department, 1, Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(actions)
         section = QHBoxLayout()
         section_icon = row_icon('department',28)
         section.addWidget(section_icon)
@@ -240,6 +249,7 @@ class AcademicHierarchy(QWidget):
         semester_form = page.form_stack.widget(0).layout()
         field_row = semester_form.itemAt(0).layout()
         field_row.card_width = 140
+        field_row.max_columns = 3
         preview_pair = QVBoxLayout()
         preview_label = QLabel('Preview')
         preview_label.setStyleSheet(DESCRIPTION_STYLE)
@@ -255,8 +265,7 @@ class AcademicHierarchy(QWidget):
                         widget.setStyleSheet(f'font-size: 14px; color: {SECONDARY}; background: transparent;')
         page.sem_preview_label.setProperty('badge',True)
         page.sem_preview_label.setStyleSheet(f'background: #343C68; color: {TEXT}; border: 1px solid {ACCENT}; border-radius: 7px; padding: 5px 16px; font-size: 18px; font-weight: 600;')
-        for combo in (page.year_combo,page.sem_in_year_combo):
-            combo.setStyleSheet(f'font-size: 16px; background: {INSET}; border: 1px solid #657D97; border-radius: 7px; padding: 8px 12px;')
+        self.refresh_theme()
         page.save_sem_btn.setStyleSheet(PRIMARY_BUTTON_STYLE.replace('font-size: 13px','font-size: 16px'))
         page.cancel_sem_btn.setStyleSheet(SECONDARY_BUTTON_STYLE.replace('font-size: 13px','font-size: 16px'))
         old_actions = semester_form.itemAt(1).layout()
@@ -297,6 +306,12 @@ class AcademicHierarchy(QWidget):
         self.list_layout.setSpacing(12)
         self.stack.addWidget(self.list_content)
         self.stack.addWidget(detailed_table)
+        self._editor_scroll = None
+        self._reveal_timer = QTimer(self)
+        self._reveal_timer.setSingleShot(True)
+        self._reveal_timer.timeout.connect(self._reveal_editor)
+        self.list_content.installEventFilter(self)
+        self.editor_card.installEventFilter(self)
         layout.addWidget(self.stack,1)
         self.empty = QFrame()
         empty_layout = QVBoxLayout(self.empty)
@@ -329,8 +344,72 @@ class AcademicHierarchy(QWidget):
         self.filters.bind_layout(layout)
         self.set_view(0)
 
+    def refresh_theme(self):
+        arrow = (ASSETS_DIR / f'spin-down-{theme_name()}.svg').as_posix().replace('"', '\\"')
+        for combo in (self.page.year_combo, self.page.sem_in_year_combo):
+            combo.setStyleSheet(f'''
+                QComboBox {{ font-size: 16px; background: {INSET}; border: 1px solid #657D97;
+                    border-radius: 7px; padding: 8px 30px 8px 12px; }}
+                QComboBox:focus {{ border-color: {ACCENT}; }}
+                QComboBox::down-arrow {{ image: url("{arrow}"); width: 14px; height: 9px; }}
+            ''')
+
+    def eventFilter(self, watched, event):
+        if watched is self.list_content and event.type() in (
+            QEvent.Type.LayoutRequest, QEvent.Type.Resize, QEvent.Type.Show
+        ):
+            self._fit_list()
+        if self.active_editor and event.type() in (QEvent.Type.Resize, QEvent.Type.LayoutRequest):
+            self._reveal_timer.start(0)
+        return super().eventFilter(watched, event)
+
+    def _fit_list(self):
+        # The stack can retain the collapsed row height when an inline form
+        # opens without a window resize. Measure the expanded list at its actual width.
+        height = 0
+        if self.stack.currentWidget() is self.list_content:
+            height = max(0, self.list_content.heightForWidth(self.list_content.width()))
+        if self.stack.minimumHeight() != height:
+            self.stack.setMinimumHeight(height)
+
+    def _reveal_editor(self):
+        if not self.active_editor or not self.editor_card.isVisible():
+            return
+        if self._editor_scroll is None:
+            ancestor = self.parentWidget()
+            while ancestor and not isinstance(ancestor, QScrollArea):
+                ancestor = ancestor.parentWidget()
+            if ancestor is None:
+                return
+            # A height-only window change can clip the form without resizing it.
+            self._editor_scroll = ancestor
+            ancestor.viewport().installEventFilter(self)
+        self._editor_scroll.ensureWidgetVisible(self.editor_card, 16, 16)
+
+    def _checkbox(self, kind, record):
+        box = QCheckBox()
+        box.setAccessibleName(f"Select {kind} {record.name}")
+        box.clicked.connect(self._update_delete_button)
+        self.checkboxes[kind, record.id] = box
+        return box
+
+    def _checked(self):
+        return [key for key, box in self.checkboxes.items()
+                if box.isChecked() and box.isVisibleTo(self.list_content)]
+
+    def _update_delete_button(self):
+        count = len(self._checked())
+        self.delete_button.setEnabled(bool(count))
+        self.delete_button.setText(f"Delete Selected ({count})" if count else "Delete Selected")
+
+    def delete_checked(self):
+        self.page.delete_structure(self._checked())
+
     def set_view(self, index):
+        self.delete_button.setVisible(index != 3)
+        self.page.table.clearSelection()
         self.stack.setCurrentIndex(1 if index == 3 else 0)
+        self._fit_list()
         self.detailed_button.setChecked(index==3)
         self.section_title.setText(['Departments & batches','Batches','Semesters','Detailed academic data'][index])
         self.apply_filter()
@@ -341,6 +420,8 @@ class AcademicHierarchy(QWidget):
 
     def refresh(self):
         department_state,batch_state = self._remember_state()
+        checked = self._checked()
+        self.checkboxes.clear()
         active = self.active_editor
         if active:
             self.editor_home.addWidget(self.editor_card)
@@ -358,6 +439,7 @@ class AcademicHierarchy(QWidget):
         self.page.stats_badge.setToolTip(f'{len(semesters)} semesters')
         for dept in departments.values():
             row = ExpandableRow(dept.name,expanded=department_state.get(dept.id,False))
+            row.identity.insertWidget(0, self._checkbox("department", dept))
             icon = row_icon('department',26)
             row.identity.addWidget(icon)
             row.identity.addWidget(structure_badge(dept.code,code=True))
@@ -379,6 +461,7 @@ class AcademicHierarchy(QWidget):
             self.list_layout.addWidget(row)
             for batch in group:
                 child = ExpandableRow(batch.name,expanded=batch_state.get(batch.id,False),nested=True)
+                child.identity.insertWidget(0, self._checkbox("batch", batch))
                 batch_icon = row_icon('users',24)
                 child.identity.addWidget(batch_icon)
                 child.identity.addWidget(child.heading,1)
@@ -416,7 +499,8 @@ class AcademicHierarchy(QWidget):
                 child.term_rows = {}
                 for sem in terms:
                     term_cell = QWidget()
-                    term_row = ResponsiveRow(term_cell)
+                    term_row = ResponsiveRow(term_cell, breakpoint=0)
+                    term_row.addWidget(self._checkbox("semester", sem))
                     label = WrappingLabel(f'{self.semester_code(sem)}  ·  {sem.name}')
                     label.setStyleSheet(DESCRIPTION_STYLE)
                     term_row.addWidget(label,1)
@@ -438,6 +522,9 @@ class AcademicHierarchy(QWidget):
                 text.setWordWrap(True)
                 text.setStyleSheet(DESCRIPTION_STYLE)
                 row.body_layout.addWidget(text)
+        for key in checked:
+            if key in self.checkboxes:
+                self.checkboxes[key].setChecked(True)
         if active:
             self._place_editor(*active)
         self.list_layout.addStretch()
@@ -485,14 +572,23 @@ class AcademicHierarchy(QWidget):
         self.empty.setVisible(empty)
         self.empty_add.setVisible(not self.page.department_records)
         self.empty_text.setText('No departments yet. Add a department to start your academic structure.' if not self.page.department_records else 'No matching records. Use Clear All to reset.')
-        for table_row in range(self.page.table.rowCount()):
-            item = self.page.table.item(table_row,0)
-            data = item.data(Qt.ItemDataRole.UserRole) if item else None
-            match = data is not None and any(
+        for (kind, key), box in self.checkboxes.items():
+            box.setVisible(mode == ("department", "batch", "semester").index(kind))
+            if not box.isVisibleTo(self.list_content):
+                box.setChecked(False)
+        self._update_delete_button()
+
+        def matches(item):
+            data = item.data(Qt.ItemDataRole.UserRole)
+            return data is not None and any(
                 r['department']==data.get('dept_id') and
                 (data.get('batch_id') is None or r['batch']==data['batch_id']) and
                 (data.get('sem_id') is None or r['semester']==data['sem_id']) for r in records)
-            self.page.table.setRowHidden(table_row,not match)
+
+        filter_rows(self.page.table, matches)
+        self.page._on_table_selection_changed()
+        if self.active_editor and not self.editor_card.isVisibleTo(self):
+            self._place_editor(*self.active_editor)
         if mode in (1,2):
             dimension = 'batch' if mode==1 else 'semester'
             selected = {r[dimension] for r in records if r[dimension] is not None}
@@ -518,6 +614,7 @@ class AcademicHierarchy(QWidget):
         if self.active_editor is not None:
             self.editor_notice.setText('Save or cancel the current editor before opening another record.')
             self.editor_notice.show()
+            self._place_editor(*self.active_editor)
             return
         self._opening = True
         reset = getattr(self.page,f'reset_{kind}_form')
@@ -581,7 +678,10 @@ class AcademicHierarchy(QWidget):
 
     def _place_editor(self, kind, key, parent_id):
         target = None
-        if kind=='semester':
+        if self.tabs.currentIndex() == 3:
+            # The hierarchy is hidden behind the detailed table.
+            target = None
+        elif kind=='semester':
             target = self.batch_rows.get(parent_id)
             if target:
                 for row in self.department_rows.values():
@@ -594,6 +694,17 @@ class AcademicHierarchy(QWidget):
                 target.set_expanded(True)
         elif key is not None:
             target = self.department_rows.get(key)
+        if target and not target.isVisibleTo(self.list_content):
+            target = None
+        previous = self.editor_card.parentWidget()
+        if isinstance(previous, ExpandableRow) and previous is not target:
+            self._clear_editing(previous)
+        if kind == 'semester':
+            batch = self.page.batch_records.get(parent_id)
+            self.editor_title.setVisible(target is None)
+            if batch:
+                dept = self.page.department_records.get(batch.department_id)
+                self.editor_title.setText(f'{dept.code} · {batch.name}' if dept else batch.name)
         (target.editor_slot if target else self.editor_home).addWidget(self.editor_card)
         if target:
             target.setProperty('editing',True)
@@ -603,24 +714,24 @@ class AcademicHierarchy(QWidget):
             target.style().polish(target)
         self.editor_card.show()
         self.editor_card.setFocus()
-        ancestor = self.parentWidget()
-        from PySide6.QtWidgets import QScrollArea
-        while ancestor:
-            if isinstance(ancestor,QScrollArea):
-                ancestor.ensureWidgetVisible(self.editor_card,16,16)
-                break
-            ancestor = ancestor.parentWidget()
+        self._reveal_timer.start(0)
+
+    @staticmethod
+    def _clear_editing(row):
+        row.setProperty('editing',False)
+        row.setProperty('inlineSemesterEditor',False)
+        row._update_expansion()
+        row.style().unpolish(row)
+        row.style().polish(row)
 
     def close_editor(self, *_):
         if self._opening:
             return
+        self._reveal_timer.stop()
         self.editor_card.hide()
-        for row in [*self.department_rows.values(),*self.batch_rows.values()]:
-            row.setProperty('editing',False)
-            row.setProperty('inlineSemesterEditor',False)
-            row._update_expansion()
-            row.style().unpolish(row)
-            row.style().polish(row)
+        previous = self.editor_card.parentWidget()
+        if isinstance(previous, ExpandableRow):
+            self._clear_editing(previous)
         self.editor_home.addWidget(self.editor_card)
         self.active_editor = None
         self.editor_notice.setText('')

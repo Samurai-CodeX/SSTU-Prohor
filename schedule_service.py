@@ -4,7 +4,7 @@ import json
 
 from sqlalchemy import func, select, text
 from database import SessionLocal
-from models import RoutineEntry, ScheduleSettings
+from models import RoutineEntry, RoutinePlan, ScheduleSettings
 from teacher_auth import require_admin
 
 
@@ -83,13 +83,14 @@ def consecutive_teaching_times(previous_end, next_start, short_break, lunch_star
     """Lunch may separate consecutive teaching slots, but is never a class."""
     gap = time_to_minutes(next_start) - time_to_minutes(previous_end)
     return gap >= 0 and (gap == short_break or
-                        (previous_end <= lunch_start and next_start >= lunch_end))
+                        (lunch_start is not None and previous_end <= lunch_start and next_start >= lunch_end))
 
 
 def valid_session_slots(slots, short_break, lunch_start, lunch_end):
     """A complete same-day block can pause for lunch between teaching slots."""
     if not slots or any(slot is None or
-            (slot.start_time < lunch_end and slot.end_time > lunch_start) for slot in slots):
+            (lunch_start is not None and slot.start_time < lunch_end and slot.end_time > lunch_start)
+            for slot in slots):
         return False
     return all(second.number == first.number + 1 and consecutive_teaching_times(
         first.end_time, second.start_time, short_break, lunch_start, lunch_end)
@@ -119,19 +120,15 @@ def validate_schedule_settings(
     day_end: time,
     class_duration_minutes: int,
     short_break_minutes: int,
-    lunch_start: time,
-    lunch_end: time,
+    lunch_start: time = DEFAULT_LUNCH_START,
+    lunch_end: time = DEFAULT_LUNCH_END,
+    *,
+    lunch_enabled: bool = True,
 ) -> None:
     """Validate schedule timing rules."""
 
     start_minutes = time_to_minutes(day_start)
     end_minutes = time_to_minutes(day_end)
-    lunch_start_minutes = time_to_minutes(
-        lunch_start
-    )
-    lunch_end_minutes = time_to_minutes(
-        lunch_end
-    )
 
     if start_minutes >= end_minutes:
         raise ValueError(
@@ -158,10 +155,10 @@ def validate_schedule_settings(
             "Short break cannot exceed 120 minutes."
         )
 
-    if not (
+    if lunch_enabled and not (
         start_minutes
-        < lunch_start_minutes
-        < lunch_end_minutes
+        < time_to_minutes(lunch_start)
+        < time_to_minutes(lunch_end)
         < end_minutes
     ):
         raise ValueError(
@@ -175,10 +172,12 @@ def generate_slots(
     day_end: time,
     class_duration_minutes: int,
     short_break_minutes: int,
-    lunch_start: time,
-    lunch_end: time,
+    lunch_start: time = DEFAULT_LUNCH_START,
+    lunch_end: time = DEFAULT_LUNCH_END,
+    *,
+    lunch_enabled: bool = True,
 ) -> list[GeneratedSlot]:
-    """Generate valid class slots around the lunch break."""
+    """Generate a continuous teaching day or split it around lunch."""
 
     validate_schedule_settings(
         day_start,
@@ -187,20 +186,15 @@ def generate_slots(
         short_break_minutes,
         lunch_start,
         lunch_end,
+        lunch_enabled=lunch_enabled,
     )
 
     generated_slots = []
 
-    segments = [
-        (
-            time_to_minutes(day_start),
-            time_to_minutes(lunch_start),
-        ),
-        (
-            time_to_minutes(lunch_end),
-            time_to_minutes(day_end),
-        ),
-    ]
+    start, end = time_to_minutes(day_start), time_to_minutes(day_end)
+    segments = [(start, end)]
+    if lunch_enabled:
+        segments = [(start, time_to_minutes(lunch_start)), (time_to_minutes(lunch_end), end)]
 
     slot_number = 1
 
@@ -259,14 +253,75 @@ def get_schedule_settings() -> ScheduleSettings | None:
         )
 
 
+def preview_slot_change(slots, values):
+    """Explain lost placements and suggest changes without writing to any plan."""
+    with SessionLocal() as session:
+        last, affected, plans = session.execute(select(
+            func.max(RoutineEntry.slot_number), func.count(RoutineEntry.id),
+            func.count(RoutineEntry.routine_plan_id.distinct())
+        ).where(RoutineEntry.slot_number > len(slots))).one()
+        if not affected:
+            return "", []
+        published = session.scalar(select(RoutinePlan.name).join(RoutineEntry).where(
+            RoutinePlan.status == "Published", RoutineEntry.slot_number > len(slots)))
+        if published:
+            return (f'Published routine "{published}" uses a slot beyond the new end time. '
+                    'Keep the current timing or return it to Draft first.'), []
+        saved = session.get(ScheduleSettings, 1)
+        duration = saved.class_duration_minutes if saved else DEFAULT_CLASS_DURATION
+        pause = saved.short_break_minutes if saved else DEFAULT_SHORT_BREAK
+
+    message = (f"{affected} scheduled {'period' if affected == 1 else 'periods'} in "
+               f"{plans} {'draft' if plans == 1 else 'drafts'} "
+               f"{'falls' if affected == 1 else 'fall'} outside this {len(slots)}-slot day. "
+               f"Keep at least {last} slots per day to preserve the layout.")
+    options = []
+
+    def offer(label, **changes):
+        try:
+            candidate = generate_slots(**(values | changes))
+        except ValueError:
+            return False
+        if len(candidate) < last:
+            return False
+        options.append((label, changes))
+        return True
+
+    # Keep the selected end time. Try the current lengths, then the saved
+    # ones, before proposing an earlier start or shorter classes.
+    if values["lunch_enabled"]:
+        offer("Skip lunch", lunch_enabled=False)
+    if not options and (duration, pause) != (values["class_duration_minutes"], values["short_break_minutes"]):
+        label = f"{duration} min classes · {pause} min breaks"
+        lengths = dict(class_duration_minutes=duration, short_break_minutes=pause)
+        if not offer(label, **lengths) and values["lunch_enabled"]:
+            offer(label + " · No lunch", **lengths, lunch_enabled=False)
+
+    duration = values["class_duration_minutes"]
+    pause = values["short_break_minutes"]
+    if not values["lunch_enabled"]:
+        end = time_to_minutes(values["day_end"])
+        available = end - time_to_minutes(values["day_start"]) - (last - 1) * pause
+        shorter = available // last
+        if not options and shorter >= 10:
+            offer(f"Use {shorter} min classes", class_duration_minutes=shorter)
+        start = end - last * duration - (last - 1) * pause
+        if start >= 0:
+            earlier = minutes_to_time(start)
+            offer(f"Start at {format_time(earlier)}", day_start=earlier)
+    return message, options
+
+
 def save_schedule_settings(
     day_start: time,
     day_end: time,
     class_duration_minutes: int,
     short_break_minutes: int,
-    lunch_start: time,
-    lunch_end: time,
+    lunch_start: time = DEFAULT_LUNCH_START,
+    lunch_end: time = DEFAULT_LUNCH_END,
     working_days: list[str] | None = None,
+    *,
+    lunch_enabled: bool = True,
 ) -> int:
     """Validate and save the global schedule settings."""
 
@@ -278,6 +333,7 @@ def save_schedule_settings(
         short_break_minutes,
         lunch_start,
         lunch_end,
+        lunch_enabled=lunch_enabled,
     )
 
     with SessionLocal() as session:
@@ -296,7 +352,8 @@ def save_schedule_settings(
         from schedule_timing_sync import synchronize_routine_times
         old_slots, old_break, old_lunch_start, old_lunch_end = _timing(session)
         synchronize_routine_times(
-            session, slots, short_break_minutes, lunch_start, lunch_end,
+            session, slots, short_break_minutes,
+            lunch_start if lunch_enabled else None, lunch_end if lunch_enabled else None,
             previous_slots=old_slots, previous_short_break=old_break,
             previous_lunch_start=old_lunch_start, previous_lunch_end=old_lunch_end,
         )
@@ -329,6 +386,7 @@ def save_schedule_settings(
             settings.lunch_start = lunch_start
             settings.lunch_end = lunch_end
 
+        settings.lunch_enabled = lunch_enabled
         settings.working_days = json.dumps(days)
         session.commit()
 

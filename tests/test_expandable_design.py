@@ -99,6 +99,64 @@ class TestExpandableDesign(IsolatedDBTestCase):
         QTest.qWait(280)
         self.assertTrue(h.batch_rows[self.batch].body.isVisible())
 
+    def assert_semester_editor_visible(self):
+        self.settle()
+        p = self.setup
+        for control in (p.year_combo, p.sem_in_year_combo, p.sem_preview_label,
+                        p.save_sem_btn, p.cancel_sem_btn):
+            self.assertTrue(control.isVisible())
+            self.assertEqual(control.visibleRegion().boundingRect(), control.rect())
+
+    def test_semester_dropdown_survives_fullscreen_and_wrapped_editor(self):
+        h, p = self.hierarchy, self.setup
+        h.tabs.setCurrentIndex(2)
+        self.win.resize(1024, 720)
+        self.settle()
+        row = h.batch_rows[self.batch].term_rows[self.semester]
+        next(b for b in row.findChildren(QToolButton) if b.toolTip() == 'Edit semester').click()
+        self.assert_semester_editor_visible()
+        self.win.showFullScreen()
+        self.assert_semester_editor_visible()
+        self.assertTrue(self.win.isFullScreen())
+        for combo in (p.year_combo, p.sem_in_year_combo):
+            combo.showPopup()
+            self.settle()
+            self.assertTrue(combo.view().isVisible())
+            QTest.keyClick(combo.view(), Qt.Key.Key_Down)
+            QTest.keyClick(combo.view(), Qt.Key.Key_Return)
+            self.assertEqual(combo.currentData(), 2)
+        self.assertEqual(p.sem_preview_label.text(), '2-2')
+        self.win.showNormal()
+        for size in ((800, 600), (1440, 900), (1024, 720)):
+            self.win.resize(*size)
+            self.assert_semester_editor_visible()
+            self.assertEqual(p.sem_preview_label.text(), '2-2')
+        with patch.object(QMessageBox, 'information'):
+            p.save_sem_btn.click()
+        saved = next(s for s in semester_service.get_semesters() if s.id == self.semester)
+        self.assertEqual((saved.batch_id, saved.year_number, saved.semester_in_year), (self.batch, 2, 2))
+
+    def test_fullscreen_detailed_table_edit_keeps_the_active_semester_visible(self):
+        h, p = self.hierarchy, self.setup
+        self.win.showFullScreen()
+        h.tabs.setCurrentIndex(2)
+        self.settle()
+        h.open_editor('semester', self.semester)
+        self.assert_semester_editor_visible()
+        p.sem_in_year_combo.setCurrentIndex(1)
+        h.detailed_button.click()
+        self.assert_semester_editor_visible()
+        self.assertEqual(p.sem_preview_label.text(), '1-2')
+        p.cancel_sem_btn.click()
+        self.settle()
+        p.table.selectRow(0)
+        p.btn_edit_selected.click()
+        self.assert_semester_editor_visible()
+        self.assertEqual(p.sem_preview_label.text(), '1-1')
+        self.assertEqual(p.editing_sem_id, self.semester)
+        p.cancel_sem_btn.click()
+        self.assertIsNone(h.active_editor)
+
     def test_inline_semester_create_edit_cancel_validation_and_delete(self):
         h,p = self.hierarchy,self.setup
         h.open_editor('semester',parent_id=self.batch)

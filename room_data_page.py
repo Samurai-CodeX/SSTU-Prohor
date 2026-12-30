@@ -17,9 +17,9 @@ from PySide6.QtWidgets import (
 from ui_components import AppButton as QPushButton
 
 from department_service import get_departments
+from room_allocation_dialog import RoomAllocationDialog
 from room_service import (
     create_room,
-    delete_room,
     get_rooms,
     update_room,
 )
@@ -127,9 +127,6 @@ class RoomDataPage(QWidget):
         self.room_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
-        self.room_table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
 
         header = self.room_table.horizontalHeader()
 
@@ -173,6 +170,10 @@ class RoomDataPage(QWidget):
         )
         button_layout.addWidget(self.delete_button)
 
+        self.allocation_button = QPushButton("Room Allocation")
+        self.allocation_button.setStyleSheet(SECONDARY_BUTTON_STYLE)
+        self.allocation_button.clicked.connect(self.edit_allocation)
+        button_layout.addWidget(self.allocation_button)
         button_layout.addStretch()
         layout.addLayout(button_layout)
 
@@ -182,6 +183,12 @@ class RoomDataPage(QWidget):
                             reset=self.reset_form, edit=self.edit_selected_room, delete=self.delete_selected_room,
                             name_column=3, category_column=4, description='Manage departmental and shared classrooms, buildings and room types.')
         prepare_page(self)
+
+    def edit_allocation(self):
+        dialog = RoomAllocationDialog(parent=self)
+        if dialog.exec():
+            self.rooms_changed.emit()
+        dialog.deleteLater()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -260,26 +267,11 @@ class RoomDataPage(QWidget):
             self.directory.refresh()
 
     def get_selected_room(self):
-        rows = (
-            self.room_table
-            .selectionModel()
-            .selectedRows()
-        )
-
-        if not rows:
-            QMessageBox.warning(
-                self,
-                "No Room Selected",
-                "Select a room from the table first.",
-            )
+        key = self.directory.selected_id()
+        if key is None:
+            QMessageBox.warning(self, "Select One Room", "Select exactly one room to edit.")
             return None
-
-        row = rows[0].row()
-        room_id = int(
-            self.room_table.item(row, 0).text()
-        )
-
-        return self.room_records.get(room_id)
+        return self.room_records.get(int(key))
 
     def edit_selected_room(self):
         room = self.get_selected_room()
@@ -319,48 +311,15 @@ class RoomDataPage(QWidget):
         self.building_name_input.setFocus()
 
     def delete_selected_room(self):
-        room = self.get_selected_room()
-
-        if room is None:
+        deleted = self.directory.delete_records(self.room_records, (1, 2, 3))
+        if not deleted:
             return
-
-        answer = QMessageBox.question(
-            self,
-            "Delete Room",
-            (
-                f"Delete '{room.building_name} - "
-                f"{room.room_name}'?"
-            ),
-            QMessageBox.StandardButton.Yes
-            | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        try:
-            delete_room(room.id)
-
-        except ValueError as error:
-            QMessageBox.warning(
-                self,
-                "Cannot Delete Room",
-                str(error),
-            )
-            return
-
-        if self.selected_room_id == room.id:
+        if self.selected_room_id in deleted:
             self.reset_form()
-
         self.load_rooms()
-
-        QMessageBox.information(
-            self,
-            "Room Deleted",
-            "Room deleted successfully.",
-        )
         self.rooms_changed.emit()
+        message = "Room deleted successfully." if len(deleted) == 1 else f"{len(deleted)} rooms deleted."
+        QMessageBox.information(self, "Deleted", message)
 
     def save_room(self):
         department_id = (

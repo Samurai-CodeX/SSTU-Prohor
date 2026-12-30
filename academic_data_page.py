@@ -128,5 +128,5 @@ class AcademicDataPage(QWidget):
         prepare_page(self)
 
 
-def create_academic_data_page() -> QWidget:
+def create_academic_data_page() -> AcademicDataPage:
     return AcademicDataPage()

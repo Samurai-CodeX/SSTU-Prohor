@@ -8,6 +8,7 @@ from database import SessionLocal
 from models import Batch, BatchScheduleTarget, CourseOffering, DepartmentScheduleConfig, Room, RoutineEntry, RoutinePlan, Semester, Teacher
 from teacher_auth import require_admin
 from routine_conflicts import competing_plan_ids
+from room_allocation import RoomAllocation
 
 
 STATUS_DRAFT = "Draft"
@@ -293,7 +294,13 @@ def validate_plan_for_publish(session, plan: RoutinePlan) -> None:
 
     from offering_assignment_service import assignment_map, assigned_teacher
     assignments = assignment_map(session)
+    allocation = RoomAllocation(session, plan.department_id)
     for entry in plan_entries:
+        offering = session.get(CourseOffering, entry.course_offering_id)
+        if not offering or offering.course_id not in allocation.courses:
+            raise ValueError('A saved class has an invalid course for this department.')
+        allocation.validate(batch.id, allocation.courses[offering.course_id], entry.room_id,
+                            room_override=entry.room_override)
         if entry.teacher_id!=assigned_teacher(entry,assignments):
             raise ValueError('This routine has stale teacher assignments. Use Sync teachers before publishing.')
 

@@ -87,6 +87,66 @@ class TestScheduleTimingSync(IsolatedDBTestCase):
         self.assertFalse(valid([slots[3],replace(slots[4],start_time=time(13,10))]))
         self.assertFalse(valid([slots[1],replace(slots[2],start_time=time(11,10))]))
 
+    def test_no_lunch_keeps_short_breaks_and_retimes_a_whole_lab(self):
+        self.place(self.lab, 'Sunday', 4)
+        before = self.snapshot()
+        schedule.save_schedule_settings(**TIMING, lunch_enabled=False)
+        slots, pause = entries.get_current_slots()
+        self.assertEqual(pause, 10)
+        self.assertEqual(slots[4].start_time, time(13))
+        self.assertEqual({row[-2] for row in self.snapshot()}, {time(12), time(13)})
+        self.assertTrue(schedule.valid_session_slots(slots[3:5], pause, None, None))
+        self.assertFalse(schedule.consecutive_teaching_times(time(12, 50), time(13, 30), pause, None, None))
+        entries.move_routine_session(self.plan, 'Sunday', 4, 'Monday', 4)
+        entries.move_routine_session(self.plan, 'Monday', 4, 'Sunday', 4)
+        schedule.save_schedule_settings(**TIMING, lunch_enabled=True)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_no_lunch_only_available_block_ends_at_two_and_published_times_are_protected(self):
+        import auto_schedule_service
+        course_offering_service.delete_course_offering(self.theory)
+        with database.SessionLocal() as session:
+            session.get(CourseOffering, self.lab).weekly_sessions = 1
+            session.commit()
+        schedule.save_schedule_settings(time(12), time(14), 60, 0,
+                                        working_days=['Sunday'], lunch_enabled=False)
+        result = auto_schedule_service.auto_schedule_routine_plan(self.plan)
+        self.assertTrue(result['success'], result)
+        self.assertEqual([row[-2:] for row in self.snapshot()],
+                         [(time(12), time(13)), (time(13), time(14))])
+        routine_plan_service.publish_routine_plan(self.plan)
+        with self.assertRaisesRegex(ValueError, 'Draft'):
+            schedule.save_schedule_settings(**TIMING)
+        self.assertFalse(schedule.get_schedule_settings().lunch_enabled)
+        self.assert_clock_matches()
+
+    def test_migrate_existing_checks_and_revision_triggers_before_disabling_lunch(self):
+        from sync_database import apply_tracking
+        ScheduleSettings.__table__.drop(self.engine)
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql("""CREATE TABLE schedule_settings (
+                id INTEGER PRIMARY KEY, day_start TIME NOT NULL, day_end TIME NOT NULL,
+                class_duration_minutes INTEGER, short_break_minutes INTEGER,
+                lunch_start TIME NOT NULL, lunch_end TIME NOT NULL, working_days VARCHAR(120),
+                CHECK(day_start < lunch_start), CHECK(lunch_start < lunch_end),
+                CHECK(lunch_end < day_end))""")
+            conn.exec_driver_sql("""INSERT INTO schedule_settings VALUES
+                (1, '09:00:00', '17:00:00', 50, 10, '12:45:00', '13:30:00', '["Sunday"]')""")
+        apply_tracking(self.db_path, backup=False)
+        apply_tracking(self.db_path, backup=False, finalize_schema=True)
+        database.migrate_database()
+        self.assertTrue(schedule.get_schedule_settings().lunch_enabled)
+        self.assertEqual(schedule.get_schedule_settings().lunch_start, time(12, 45))
+        with self.engine.connect() as conn:
+            revision = conn.scalar(text('SELECT revision FROM app_data_revision'))
+        schedule.save_schedule_settings(time(9), time(12), 60, 0, lunch_enabled=False)
+        database.migrate_database()
+        self.assertEqual(schedule.get_working_days(), ['Sunday'])
+        self.assertFalse(schedule.get_schedule_settings().lunch_enabled)
+        self.assertEqual(len(entries.get_current_slots()[0]), 3)
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.scalar(text('SELECT revision FROM app_data_revision')), revision + 1)
+
     def test_lunch_session_is_one_picker_option_moves_swaps_and_deletes_as_a_whole(self):
         first = set(self.place(self.lab,'Sunday',4))
         second = set(self.place(self.lab,'Monday',1))

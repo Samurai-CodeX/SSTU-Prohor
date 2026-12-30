@@ -1,6 +1,8 @@
 import json
 from datetime import date
 
+from bulk_delete_ui import delete_drafts
+from row_selection import RowCheckboxes, filter_rows, restore_ids, selected_ids
 from styles import themed_color
 from PySide6.QtCore import QEvent, QMimeData, QPoint, Qt, Signal, QTimer
 from PySide6.QtGui import QColor, QDrag, QFont, QFontMetrics, QPainter, QPen, QPixmap
@@ -41,6 +43,8 @@ from responsive_ui import (
 
 from auto_schedule_service import auto_schedule_routine_plan
 from batch_service import get_batches
+from batch_move_dialog import BatchMoveDialog
+from batch_move_service import MoveRequest, confirm_batch_move, preview_batch_move
 from course_offering_service import get_course_offerings
 from course_service import get_courses, get_course_short_name
 from department_service import get_departments
@@ -62,6 +66,7 @@ from routine_plan_service import (
     get_plan_teacher_ids,
 )
 from routine_entry_service import (
+    BatchBookingConflict,
     get_routine_entries,
     get_semester_offering_stats,
     get_offering_drop_options,
@@ -586,9 +591,7 @@ class GeneratePage(QWidget):
         self.plans_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
-        self.plans_table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
+        self.plan_checkboxes = RowCheckboxes(self.plans_table)
 
         header = self.plans_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -789,9 +792,10 @@ class GeneratePage(QWidget):
 
         self.grid = RoutineGrid()
         self.grid.session_moved.connect(self.handle_session_moved)
+        self.grid.teacher_clash.connect(self.show_teacher_clash)
         self.grid.drop_handler = self.handle_offering_dropped
         self.grid.drop_validator = self.preview_offering_drop
-        self.grid.drop_rejected.connect(lambda reason: self.selection_label.setText(f"Cannot drop: {reason}"))
+        self.grid.drop_rejected.connect(lambda reason: self._set_feedback(f"Cannot drop: {reason}"))
         self.grid.unschedule_requested.connect(self.handle_unschedule_slot)
         self.grid.slot_clicked.connect(self.handle_slot_clicked)
         grid_col.addWidget(self.grid, 1)
@@ -809,6 +813,20 @@ class GeneratePage(QWidget):
             font-size: 12px;
         """)
         grid_col.addWidget(self.selection_label)
+        self.clash_actions = QWidget()
+        actions = ResponsiveRow(self.clash_actions, breakpoint=0)
+        self.show_times_button = QPushButton('Yes, show available times')
+        self.show_times_button.clicked.connect(self._review_teacher_move)
+        self.open_clash_button = QPushButton('Open routine')
+        self.open_clash_button.clicked.connect(self._open_clashing_routine)
+        self.dismiss_clash_button = QPushButton('Not now')
+        self.dismiss_clash_button.clicked.connect(lambda: self._set_feedback('No classes were changed.'))
+        for button in (self.show_times_button, self.open_clash_button, self.dismiss_clash_button):
+            button.setStyleSheet(SECONDARY_BUTTON_STYLE)
+            actions.addWidget(button)
+        self.clash_actions.hide()
+        self._pending_clash = None
+        grid_col.addWidget(self.clash_actions)
         workspace.addLayout(grid_col, 3)
 
         # Right column: Course Offerings Shelf
@@ -848,6 +866,7 @@ class GeneratePage(QWidget):
             )
             return False
 
+        selection = set(selected_ids(self.plans_table))
         self.department_records = departments
         self.batch_records = batches
         self.semester_records = semesters
@@ -872,6 +891,7 @@ class GeneratePage(QWidget):
         self.department_input.blockSignals(False)
         self.load_batch_options()
 
+        self.plans_table.clearSelection()
         self.plans_table.clearContents()
         self.plans_table.setRowCount(len(self.plan_records))
 
@@ -906,32 +926,27 @@ class GeneratePage(QWidget):
                         item.setForeground(QColor("#fbbf24"))
                 self.plans_table.setItem(row, column, item)
 
-            if plan.id == self.selected_plan_id:
-                self.plans_table.selectRow(row)
+            self.plan_checkboxes.add(row, plan.name)
 
         self.apply_plan_filters()
+        restore_ids(self.plans_table, selection or {self.selected_plan_id})
         return True
 
     def apply_plan_filters(self):
         matching = self.plan_filters.matching_ids()
-        for row in range(self.plans_table.rowCount()):
-            item = self.plans_table.item(row,0)
-            self.plans_table.setRowHidden(row,item is None or item.data(Qt.ItemDataRole.UserRole) not in matching)
-        if self.plans_table.currentRow()>=0 and self.plans_table.isRowHidden(self.plans_table.currentRow()):
-            self.plans_table.clearSelection()
-            self.plans_table.setCurrentCell(-1,-1)
+        filter_rows(self.plans_table, lambda item: item.data(Qt.ItemDataRole.UserRole) in matching)
         self.update_plan_actions()
 
     def update_plan_actions(self):
-        row = self.plans_table.currentRow()
-        item = self.plans_table.item(row, 0) if row >= 0 else None
-        plan_id = item.data(Qt.ItemDataRole.UserRole) if item else None
-        plan = self.plan_records.get(plan_id)
+        ids = selected_ids(self.plans_table)
+        plan = self.plan_records.get(ids[0]) if len(ids) == 1 else None
         self.open_button.setEnabled(plan is not None)
         is_draft = plan is not None and plan.status == "Draft"
         is_published = plan is not None and plan.status == "Published"
         self.edit_button.setEnabled(is_draft)
-        self.delete_button.setEnabled(is_draft)
+        self.delete_button.setText(f"Delete Selected ({len(ids)})" if len(ids) > 1 else "Delete Routine")
+        self.delete_button.setEnabled(bool(ids) and all(
+            key in self.plan_records and self.plan_records[key].status == "Draft" for key in ids))
         self.publish_button.setEnabled(is_draft)
         self.return_draft_button.setEnabled(is_published)
 
@@ -1003,14 +1018,11 @@ class GeneratePage(QWidget):
         self.load_selected_grid()
 
     def selected_plan_for_action(self):
-        row = self.plans_table.currentRow()
-        item = self.plans_table.item(row, 0) if row >= 0 else None
-        if item is None:
-            QMessageBox.information(
-                self, "Select Routine", "Select a routine first."
-            )
+        ids = selected_ids(self.plans_table)
+        if len(ids) != 1:
+            QMessageBox.information(self, "Select Routine", "Select exactly one routine.")
             return None
-        plan_id = item.data(Qt.ItemDataRole.UserRole)
+        plan_id = ids[0]
         if not self.refresh_plans():
             return None
         plan = self.plan_records.get(plan_id)
@@ -1078,6 +1090,13 @@ class GeneratePage(QWidget):
             dialog.deleteLater()
 
     def delete_selected_plan(self):
+        ids = selected_ids(self.plans_table)
+        if len(ids) > 1:
+            if delete_drafts(self, self.plan_records, ids):
+                self.plans_table.clearSelection()
+                self.selected_plan_id = None
+                self.refresh_plans()
+            return
         plan = self.selected_plan_for_action()
         if plan is None:
             return
@@ -1159,6 +1178,7 @@ class GeneratePage(QWidget):
             return
 
         self.selected_plan_id = plan_id
+        self.plans_table.clearSelection()
         self.plan_name_input.clear()
 
         # Automatically schedule all courses immediately upon creation!
@@ -1174,18 +1194,11 @@ class GeneratePage(QWidget):
         self.load_selected_grid()
 
     def open_selected_plan(self):
-        row = self.plans_table.currentRow()
-        if row < 0:
-            QMessageBox.information(
-                self, "Select Routine", "Select a routine from the list first."
-            )
+        ids = selected_ids(self.plans_table)
+        if len(ids) != 1:
+            QMessageBox.information(self, "Select Routine", "Select exactly one routine.")
             return
-
-        item = self.plans_table.item(row, 0)
-        if item is None:
-            return
-
-        plan_id = item.data(Qt.ItemDataRole.UserRole)
+        plan_id = ids[0]
         if not self.refresh_plans():
             return
 
@@ -1271,11 +1284,16 @@ class GeneratePage(QWidget):
         )
 
         if plan is None or semester is None or batch is None:
+            if plan is None and self.selected_plan_id is not None:
+                # The open draft may have been removed along with its batch.
+                self.selected_plan_id = None
+                self.grid.plan_id = None
+                self.pages.setCurrentIndex(0)
             self.shelf.context_label.clear()
             self.grid.filters.set_records([])
             self.shelf.update_offerings([])
             self.plan_heading.setText("No valid Batch routine is open.")
-            self.selection_label.setText(
+            self._set_feedback(
                 "Return to the list and open a routine."
             )
             return False
@@ -1312,7 +1330,7 @@ class GeneratePage(QWidget):
             stats = get_semester_offering_stats(plan.id, plan.semester_id)
             self.shelf.update_offerings(stats)
         except (ValueError,SQLAlchemyError) as error:
-            self.selection_label.setText(f"Could not load routine classes: {error}")
+            self._set_feedback(f"Could not load routine classes: {error}")
             return False
 
         mismatches = sum(getattr(entry,'stored_teacher_id',entry.teacher_id)!=entry.teacher_id for entry in entries)
@@ -1438,12 +1456,12 @@ class GeneratePage(QWidget):
         placed_sessions = sum(s["scheduled_sessions"] for s in stats)
 
         if placed_sessions == total_sessions and total_sessions > 0:
-            self.selection_label.setText(
+            self._set_feedback(
                 f"🎉 All {total_sessions} required sessions are automatically scheduled! "
                 "Drag cards on the grid to organize/swap, then click 'Preview & Generate PDF'."
             )
         else:
-            self.selection_label.setText(
+            self._set_feedback(
                 f"Status: {placed_sessions}/{total_sessions} sessions scheduled. "
                 "Drag cards on the grid to organize or swap slots, or drag from the shelf. Click 'Preview & Generate PDF' when ready."
             )
@@ -1460,7 +1478,7 @@ class GeneratePage(QWidget):
             QMessageBox.warning(self,'Cannot Sync Teachers',str(error))
             return
         self.load_selected_grid()
-        self.selection_label.setText(f'Synced {count} teacher assignment(s) from Course Offerings. Class times and rooms were preserved.')
+        self._set_feedback(f'Synced {count} teacher assignment(s) from Course Offerings. Class times and rooms were preserved.')
         self.assignments_changed.emit()
 
     def open_department_scheduler(self):
@@ -1481,7 +1499,7 @@ class GeneratePage(QWidget):
         if self.refresh_plans() and self.selected_plan_id in self.plan_records:
             self.pages.setCurrentIndex(1)
             self.load_selected_grid()
-            self.selection_label.setText(result['message'])
+            self._set_feedback(result['message'])
         self.assignments_changed.emit()
 
     def _refresh_department_routine_choices(self):
@@ -1566,7 +1584,7 @@ class GeneratePage(QWidget):
             for e in entries:
                 delete_routine_entry(e.id)
             self.load_selected_grid()
-            self.selection_label.setText("Grid cleared. All slots are now free.")
+            self._set_feedback("Grid cleared. All slots are now free.")
         except Exception as error:
             QMessageBox.warning(self, "Cannot Clear Slots", str(error))
 
@@ -1586,14 +1604,124 @@ class GeneratePage(QWidget):
                 target_slot=dst_slot,
             )
             self._refresh_after_drop()
-            self.selection_label.setText(
+            self._set_feedback(
                 f"✅ Moved/swapped sessions. Following classes were shifted later on the same day where needed."
             )
+        except BatchBookingConflict as conflict:
+            request = MoveRequest(plan.id, conflict.source_id, src_day, src_slot,
+                                  dst_day, dst_slot, conflict.entry_id, conflict.teacher_clash)
+            if conflict.teacher_clash:
+                self.show_teacher_clash(conflict.teacher_clash, request)
+            else:
+                self.resolve_batch_move(request, conflict.reason)
         except Exception as error:
-            self.selection_label.setText(f"⚠️ Cannot move: {error}")
+            self._set_feedback(f"⚠️ Cannot move: {error}")
             QMessageBox.warning(
                 self, "Cannot Move Class", f"Invalid move:\n\n{error}"
             )
+
+    def _set_feedback(self, text):
+        self._pending_clash = None
+        self.clash_actions.hide()
+        self.selection_label.setText(text)
+
+    def _clash_locked_reason(self, clash):
+        current = self.plan_records.get(self.selected_plan_id)
+        other = self.plan_records.get(clash.plan_id)
+        if not other or not current or current.status != 'Draft':
+            return 'Refresh the routine and try again.'
+        if other.status != 'Draft':
+            return 'This class belongs to a published routine and cannot be moved.'
+        if other.department_id != current.department_id:
+            return 'This class belongs to another department and cannot be moved here.'
+        return ''
+
+    def show_teacher_clash(self, clash, request=None):
+        locked = self._clash_locked_reason(clash)
+        prompt = locked or f'Would you like to change the {clash.batch_name} routine to free this time?'
+        self._set_feedback(f'{clash.message}\n\n{prompt}')
+        if not locked:
+            self._pending_clash = (self.selected_plan_id, clash, request)
+            self.show_times_button.setVisible(request is not None)
+            self.show_times_button.setStyleSheet(PRIMARY_BUTTON_STYLE)
+            self.open_clash_button.setText('Open routine' if request else 'Yes, open routine')
+            self.open_clash_button.setStyleSheet(SECONDARY_BUTTON_STYLE if request else PRIMARY_BUTTON_STYLE)
+            self.clash_actions.show()
+        QTimer.singleShot(0, self, self._reveal_clash)
+
+    def _reveal_clash(self):
+        if self.pages.currentIndex() == 1:
+            target = self.clash_actions if self._pending_clash else self.selection_label
+            self.pages.currentWidget().ensureWidgetVisible(target, 8, 14)
+
+    def _review_teacher_move(self):
+        if self._pending_clash:
+            origin, clash, request = self._pending_clash
+            if origin == self.selected_plan_id and request:
+                self.resolve_batch_move(request, clash.message)
+
+    def _open_clashing_routine(self):
+        if not self._pending_clash:
+            return
+        origin, clash, _ = self._pending_clash
+        if origin != self.selected_plan_id or not self.refresh_plans():
+            self._set_feedback('Refresh the routine and try again.')
+            return
+        locked = self._clash_locked_reason(clash)
+        if locked:
+            self._set_feedback(locked)
+            return
+        try:
+            entries = get_routine_entries(clash.plan_id)
+        except (ValueError, SQLAlchemyError) as error:
+            self._set_feedback(f'Could not open the routine. {error}')
+            return
+        if not any(e.id == clash.entry_id and e.course_offering_id == clash.offering_id
+                   and e.teacher_id == clash.teacher_id and e.day_of_week == clash.day
+                   and e.slot_number == clash.slot for e in entries):
+            self._set_feedback('This booking has changed. Try again.')
+            return
+
+        # Keep the original draft in the picker so the user can return and retry.
+        plans = self._department_plan_ids if origin in self._department_plan_ids else [origin]
+        self._department_plan_ids = list(dict.fromkeys([*plans, clash.plan_id]))
+        self.selected_plan_id = clash.plan_id
+        if not self.load_selected_grid():
+            return
+        if self.grid.filtered_entry_ids is not None and clash.entry_id not in self.grid.filtered_entry_ids:
+            self.grid.filters.clear()
+        column = next((i for i, slot in enumerate(self.grid.slots) if slot.number == clash.slot), None)
+        if column is not None and clash.day in self.grid.working_days:
+            self.grid.table.setCurrentCell(self.grid.working_days.index(clash.day), column)
+            self.grid.table.setFocus()
+            self.pages.currentWidget().ensureWidgetVisible(self.grid.table)
+        self._set_feedback(f'{clash.batch_name} · Move the conflicting class, then return to '
+                           f'{self.plan_records[origin].name} and try again.')
+
+    def resolve_batch_move(self, request, reason):
+        if not request.teacher_clash:
+            self._set_feedback(reason)
+        try:
+            review = preview_batch_move(request)
+            dialog = BatchMoveDialog(review, self)
+            try:
+                if dialog.exec() != QDialog.DialogCode.Accepted:
+                    if not request.teacher_clash:
+                        self._set_feedback(f'{reason}\nNo classes were changed.')
+                    return
+                option = dialog.selected_option()
+                if option is None or self.selected_plan_id != request.plan_id:
+                    raise ValueError('The open routine changed. Try the move again.')
+                confirm_batch_move(review, option)
+            finally:
+                dialog.deleteLater()
+        except (ValueError, AuthError, SQLAlchemyError) as error:
+            self._set_feedback(f'Cannot move class. {error}')
+            QMessageBox.warning(self, 'Cannot Move Class', str(error))
+            return
+        self._refresh_after_drop()
+        self.assignments_changed.emit()
+        self._set_feedback('Changes saved\n' + '\n\n'.join(option.changes))
 
     def preview_offering_drop(self, plan_id, offering_id, day, slot):
         try:
@@ -1609,6 +1737,9 @@ class GeneratePage(QWidget):
                 raise ValueError("This drag belongs to a different routine.")
             options = get_offering_drop_options(plan_id, offering_id, dst_day, dst_slot)
             if not options["valid"]:
+                if options.get("teacher_clash"):
+                    self.show_teacher_clash(options["teacher_clash"])
+                    return False
                 raise ValueError(options["reason"])
             source_entry = None
             if options["mode"] == "move":
@@ -1618,7 +1749,7 @@ class GeneratePage(QWidget):
                     picker = ScheduledSessionPicker(options["sessions"], f"{dst_day}, Slot {dst_slot}", self)
                     try:
                         if picker.exec() != QDialog.DialogCode.Accepted:
-                            self.selection_label.setText("Move cancelled.")
+                            self._set_feedback("Move cancelled.")
                             return False
                         source_entry = picker.selected_entry_id()
                         if source_entry is None:
@@ -1630,12 +1761,15 @@ class GeneratePage(QWidget):
             drop_course_offering(plan_id, offering_id, dst_day, dst_slot, source_entry)
             self._refresh_after_drop()
             action = "Moved" if options["mode"] == "move" else "Placed"
-            self.selection_label.setText(
+            self._set_feedback(
                 f"{action} one session on {dst_day}; following classes adjusted where needed.\n{self.shelf.counter_label.text()}"
             )
             return True
         except (ValueError, AuthError, SQLAlchemyError) as error:
-            self.selection_label.setText(f"Cannot drop offering: {error}")
+            if isinstance(error, BatchBookingConflict) and error.teacher_clash:
+                self.show_teacher_clash(error.teacher_clash)
+            else:
+                self._set_feedback(f"Cannot drop offering: {error}")
             return False
 
     def _refresh_after_drop(self):
@@ -1665,7 +1799,7 @@ class GeneratePage(QWidget):
         try:
             unschedule_slot_session(plan.id, day, slot)
             self.load_selected_grid()
-            self.selection_label.setText(
+            self._set_feedback(
                 f"🗑️ Class on {day} Slot {slot} unscheduled and returned to offerings shelf."
             )
         except Exception as error:
@@ -1774,11 +1908,14 @@ class GeneratePage(QWidget):
                             room_id=room_id,
                         )
                 except (ValueError, SQLAlchemyError) as error:
+                    if isinstance(error, BatchBookingConflict) and error.teacher_clash:
+                        self.show_teacher_clash(error.teacher_clash)
+                        return
                     QMessageBox.warning(self, "Cannot Save Class", str(error))
                     continue
 
                 self.load_selected_grid()
-                self.selection_label.setText(
+                self._set_feedback(
                     f"Class saved • {day} • {slot.label}"
                 )
                 break
@@ -1790,5 +1927,5 @@ class GeneratePage(QWidget):
         self.refresh_plans()
 
 
-def create_generate_page() -> QWidget:
+def create_generate_page() -> GeneratePage:
     return GeneratePage()

@@ -9,10 +9,12 @@ from PySide6.QtWidgets import (
 )
 
 from department_service import get_departments
-from config import ASSETS_DIR
+from room_allocation_dialog import RoomAllocationDialog
+from room_allocation import RoomAllocation
+from database import SessionLocal
 from department_schedule_service import get_department_schedule_options, schedule_department
 from responsive_ui import ResponsiveDialog, ResponsiveRow, prepare_page, scroll_page
-from styles import ACCENT, BG_INSET, BORDER, CARD_STYLE, DESCRIPTION_STYLE, PRIMARY_BUTTON_STYLE, SECTION_TITLE_STYLE
+from styles import CARD_STYLE, DESCRIPTION_STYLE, PRIMARY_BUTTON_STYLE, SECTION_TITLE_STYLE, schedule_checkbox_style
 from teacher_auth import AuthError, require_admin
 from ui_components import AppButton
 
@@ -59,7 +61,7 @@ class DepartmentScheduleDialog(ResponsiveDialog):
         layout.addWidget(heading)
         note = QLabel('Select the running batches and their current semesters once. '
                       'Their saved course offerings and assigned teachers are scheduled together. '
-                      'Lab sessions can continue after lunch; Classrooms and Lab rooms are available for labs.')
+                      'Labs can use Classrooms and Lab rooms. They can pause for lunch when enabled.')
         note.setWordWrap(True)
         note.setStyleSheet(DESCRIPTION_STYLE)
         layout.addWidget(note)
@@ -79,6 +81,9 @@ class DepartmentScheduleDialog(ResponsiveDialog):
         form.addRow('Department',self.department_input)
         form.addRow('Academic session',self.session_input)
         controls.addLayout(form)
+        self.allocation_button = AppButton('Room Allocation')
+        self.allocation_button.clicked.connect(self.edit_allocation)
+        controls.addWidget(self.allocation_button)
         self.batch_container = QWidget()
         self.batch_layout = QVBoxLayout(self.batch_container)
         self.batch_layout.setContentsMargins(0,0,0,0)
@@ -108,6 +113,25 @@ class DepartmentScheduleDialog(ResponsiveDialog):
             self.session_input.setText(academic_session)
         prepare_page(self)
 
+    def edit_allocation(self):
+        dialog = RoomAllocationDialog(self.department_input.currentData(), self)
+        if dialog.exec():
+            self.refresh_rooms()
+            self.status.clear()
+        dialog.deleteLater()
+
+    def refresh_rooms(self):
+        with SessionLocal() as session:
+            allocation = RoomAllocation(session, self.department_input.currentData())
+        for row in self.rows:
+            room = allocation.rooms.get(allocation.primary.get(row['batch_id']))
+            home = f'{room.building_name} / {room.room_name}' if room else 'No preference'
+            labs = [allocation.rooms[rid].room_name for rid in sorted(allocation.labs[row['batch_id']])]
+            summary = f'Primary classroom · {home}'
+            if labs:
+                summary += '  |  Preferred labs · ' + ', '.join(labs)
+            row['room'].setText(summary)
+
     def load_department(self):
         for row in self.rows:
             row['card'].hide()
@@ -115,6 +139,7 @@ class DepartmentScheduleDialog(ResponsiveDialog):
             row['card'].deleteLater()
         self.rows = []
         department_id = self.department_input.currentData()
+        self.allocation_button.setEnabled(department_id is not None)
         if department_id is None:
             self.generate_button.setEnabled(False)
             self.status.setText('Add a department and its batches in Academic Data first.')
@@ -128,16 +153,7 @@ class DepartmentScheduleDialog(ResponsiveDialog):
             card.setStyleSheet(CARD_STYLE)
             body = QVBoxLayout(card)
             include = QCheckBox('Schedule this batch')
-            check_path = (ASSETS_DIR/'checkmark-white.svg').as_posix().replace('"','\\"')
-            include.setStyleSheet(f'''
-                QCheckBox {{ spacing: 8px; padding: 4px; border: 1px solid transparent; border-radius: 6px; }}
-                QCheckBox:focus {{ border-color: {ACCENT}; }}
-                QCheckBox::indicator {{ width: 18px; height: 18px; border: 1px solid {BORDER};
-                    border-radius: 4px; background: {BG_INSET}; }}
-                QCheckBox::indicator:hover {{ border-color: {ACCENT}; }}
-                QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT};
-                    image: url("{check_path}"); }}
-            ''')
+            include.setStyleSheet(schedule_checkbox_style())
             body.addWidget(include)
             fields = ResponsiveRow()
             semester = QComboBox()
@@ -157,17 +173,22 @@ class DepartmentScheduleDialog(ResponsiveDialog):
             summary.setWordWrap(True)
             summary.setStyleSheet(DESCRIPTION_STYLE)
             body.addWidget(summary)
+            room = QLabel()
+            room.setWordWrap(True)
+            room.setStyleSheet(DESCRIPTION_STYLE)
+            body.addWidget(room)
             target = self.options['targets'].get(batch.id)
             if target:
                 semester.setCurrentIndex(semester.findData(target.semester_id))
                 include.setChecked(True)
             row = {'batch_id':batch.id,'card':card,'include':include,'semester':semester,
-                   'plan':plan_input,'summary':summary,'saved_plan_id':target.routine_plan_id if target else None,
+                   'plan':plan_input,'summary':summary,'room':room,'saved_plan_id':target.routine_plan_id if target else None,
                    'plan_initialized':False}
             self.rows.append(row)
             semester.currentIndexChanged.connect(self.refresh_plan_choices)
             include.toggled.connect(self.update_validation)
             self.batch_layout.addWidget(card)
+        self.refresh_rooms()
         self.refresh_plan_choices()
         prepare_page(self)
 

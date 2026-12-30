@@ -1,10 +1,10 @@
 """Reconcile saved Draft placements with an explicitly edited offering."""
 from sqlalchemy import select
 
-from models import CourseOffering, Room, RoutineEntry
+from models import CourseOffering, Semester, RoutineEntry
 from offering_assignment_service import assignment_map, assigned_teacher
 from schedule_service import WEEKDAYS, get_working_days, valid_session_slots
-from room_service import room_supports_course
+from room_allocation import RoomAllocation
 
 
 def plan_offering_reconciliation(session, offering, plans, *, semester_id, course,
@@ -15,12 +15,12 @@ def plan_offering_reconciliation(session, offering, plans, *, semester_id, cours
     same day. If a plan cannot accommodate the new requirement safely, only this
     offering's placements become pending in that plan. Other courses stay put.
     """
-    from routine_entry_service import _class_entries, _timing, _check_other_batch_conflicts
+    from routine_entry_service import _class_entries, _timing, _available_room_for_slots
     slots, short_break, lunch_start, lunch_end = _timing(session)
     slot_map = {s.number:s for s in slots}
     assignments = assignment_map(session)
     working_days = get_working_days(session)
-    room_map = {r.id:r for r in session.scalars(select(Room)).all()}
+    allocation = RoomAllocation(session, course.department_id)
     result = {'delete': [], 'updates': [], 'adjusted_sessions': 0,
               'removed_sessions': 0, 'pending_sessions': 0, 'notes': []}
     day_order = {day:index for index,day in enumerate(WEEKDAYS)}
@@ -80,31 +80,25 @@ def plan_offering_reconciliation(session, offering, plans, *, semester_id, cours
                     raise ValueError(f'{day}: following classes cannot all fit before the day ends.')
                 room_id = entry.room_id
                 changed = target or [e.slot_number for e in block] != [s.number for s in destination]
-                if target:
-                    matching = [r for r in room_map.values()
-                                if r.department_id in (None,plan.department_id)
-                                and room_supports_course(r,course.course_category)]
-                    matching.sort(key=lambda r:(r.id != room_id,
-                        course.course_category == 'Lab' and r.room_type != 'Lab',r.id))
+                # An override belongs to this course, including any new slots
+                # when its duration grows. A different course starts afresh.
+                override = entry.room_override and (not target or offering.course_id == course.id)
+                if target and not override:
+                    batch_id = session.get(Semester, plan.semester_id).batch_id
+                    matching = allocation.choices(batch_id, course)
+                    matching.sort(key=lambda r: r.id != room_id)
                     if not matching:
                         raise ValueError('No suitable room is configured for the edited course.')
-                    last_conflict = None
-                    for room in matching:
-                        try:
-                            _check_other_batch_conflicts(session,plan.id,assigned,room.id,day,destination)
-                            room_id = room.id
-                            break
-                        except ValueError as error:
-                            last_conflict = error
-                    else:
-                        raise last_conflict
+                    room_id = _available_room_for_slots(
+                        session, plan, assigned, [r.id for r in matching], day, destination)
                 elif changed:
-                    _check_other_batch_conflicts(session,plan.id,assigned,room_id,day,destination)
+                    _available_room_for_slots(session, plan, assigned, [room_id], day, destination)
                 if changed:
                     for index, slot in enumerate(destination):
                         existing = block[index] if index < len(block) else None
                         updates.append((existing,dict(routine_plan_id=plan.id,semester_id=plan.semester_id,
                             course_offering_id=entry.course_offering_id,teacher_id=assigned,room_id=room_id,
+                            room_override=override,
                             day_of_week=day,slot_number=slot.number,start_time=slot.start_time,end_time=slot.end_time)))
                     deletes.extend(block[size:])
                 cursors[day] = destination[-1].number + 1

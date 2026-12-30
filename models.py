@@ -279,6 +279,27 @@ class Room(Base):
     )
 
 
+class BatchRoomPreference(Base):
+    __tablename__ = "batch_room_preferences"
+
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id", ondelete="CASCADE"), primary_key=True)
+    room_id: Mapped[int | None] = mapped_column(ForeignKey("rooms.id", ondelete="SET NULL"))
+
+
+class BatchLabPreference(Base):
+    __tablename__ = "batch_lab_preferences"
+
+    batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id", ondelete="CASCADE"), primary_key=True)
+    room_id: Mapped[int] = mapped_column(ForeignKey("rooms.id", ondelete="CASCADE"), primary_key=True)
+
+
+class CourseRoomRequirement(Base):
+    __tablename__ = "course_room_requirements"
+
+    course_id: Mapped[int] = mapped_column(ForeignKey("courses.id", ondelete="CASCADE"), primary_key=True)
+    room_id: Mapped[int | None] = mapped_column(ForeignKey("rooms.id", ondelete="RESTRICT"))
+
+
 class ScheduleSettings(Base):
     __tablename__ = "schedule_settings"
 
@@ -291,17 +312,11 @@ class ScheduleSettings(Base):
             "short_break_minutes >= 0",
             name="ck_schedule_short_break",
         ),
+        CheckConstraint("day_start < day_end", name="ck_schedule_day_range"),
         CheckConstraint(
-            "day_start < lunch_start",
-            name="ck_schedule_lunch_after_start",
-        ),
-        CheckConstraint(
-            "lunch_start < lunch_end",
+            "lunch_enabled = 0 OR (day_start < lunch_start AND "
+            "lunch_start < lunch_end AND lunch_end < day_end)",
             name="ck_schedule_lunch_range",
-        ),
-        CheckConstraint(
-            "lunch_end < day_end",
-            name="ck_schedule_end_after_lunch",
         ),
     )
 
@@ -330,6 +345,8 @@ class ScheduleSettings(Base):
         nullable=False,
     )
 
+    # Keep the selected times when lunch is switched off.
+    lunch_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
     lunch_start: Mapped[time] = mapped_column(
         Time,
         nullable=False,
@@ -544,6 +561,9 @@ class RoutineEntry(Base):
         nullable=True,
         index=True,
     )
+
+    # An administrator chose a different room for this session only.
+    room_override: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
 
     day_of_week: Mapped[str] = mapped_column(
         String(20),

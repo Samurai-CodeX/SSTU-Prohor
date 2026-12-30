@@ -7,7 +7,7 @@ import subprocess
 import sys
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, QPointF, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QMimeData, QPointF, Qt, QTime
 from PySide6.QtGui import QDropEvent, QFont
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -107,6 +107,7 @@ class TestWorkingDays(IsolatedDBTestCase):
             connection.execute(text("INSERT INTO schedule_settings VALUES (1, '09:00:00', '17:00:00', 50, 10, '13:00:00', '13:30:00')"))
         for _ in range(2):
             database.migrate_database()
+        self.assertTrue(schedule.get_schedule_settings().lunch_enabled)
         self.assertEqual(schedule.get_working_days(), list(schedule.DEFAULT_WORKING_DAYS))
         self.assertEqual(schedule.get_schedule_settings().class_duration_minutes, 50)
         schedule.save_schedule_settings(**TIMING, working_days=["Saturday", "Monday", "Friday"])
@@ -114,6 +115,91 @@ class TestWorkingDays(IsolatedDBTestCase):
         schedule.save_schedule_settings(**TIMING)  # Existing timing-only callers keep saved days.
         self.assertEqual(schedule.get_working_days(), ["Monday", "Friday", "Saturday"])
         self.assertIn("working_days", {column["name"] for column in inspect(self.engine).get_columns("schedule_settings")})
+
+    def test_optional_lunch_preview_save_reset_and_reopen(self):
+        page, window = self.page()
+        self.assertTrue(page.lunch_enabled_input.isChecked())
+        page.lunch_start_input.setTime(QTime(12, 15))
+        page.lunch_enabled_input.click()
+        page.day_end_input.setTime(QTime(14, 0))
+        page.class_duration_input.setValue(60)
+        page.short_break_input.setValue(0)
+        self.settle()
+        self.assertFalse(page.lunch_start_input.isVisible())
+        self.assertFalse(page.lunch_end_input.isEnabled())
+        self.assertFalse(page.lunch_preview_label.isVisible())
+        self.assertFalse(page.afternoon_label.isVisible())
+        self.assertEqual(page.morning_slots_layout.count(), 5)
+        self.assertEqual(page.afternoon_slots_layout.count(), 0)
+        self.assertIn("2:00 PM", page.slot_summary_label.text())
+        self.assertNotIn("lunch", page.slot_summary_label.text())
+        page.save_button.click()
+        window.close()
+        self.engine.dispose()
+        page, _ = self.page()
+        self.assertFalse(page.lunch_enabled_input.isChecked())
+        self.assertEqual(page.lunch_start_input.time(), QTime(12, 15))
+        page.day_end_input.setTime(QTime(12, 0))
+        self.assertTrue(page.save_button.isEnabled())
+        page.lunch_enabled_input.click()
+        self.assertTrue(page.lunch_start_input.isEnabled())
+        self.assertFalse(page.save_button.isEnabled())
+        page.reset_button.click()
+        self.assertFalse(page.lunch_enabled_input.isChecked())
+        self.assertEqual(page.day_end_input.time(), QTime(14, 0))
+        page.lunch_enabled_input.click()
+        page.save_button.click()
+        self.assertTrue(schedule.get_schedule_settings().lunch_enabled)
+        self.assertTrue(page.lunch_preview_label.isVisible())
+
+    def test_shorter_day_options_keep_slot_six_and_only_write_on_save(self):
+        self.seed()
+        schedule.save_schedule_settings(**{**TIMING, "class_duration_minutes": 45, "short_break_minutes": 5})
+        routine_entry_service.place_course_offering(
+            self.plan, self.semester, self.offering, self.room, "Sunday", 6)
+        original = routine_entry_service.get_routine_entries(self.plan)[0]
+        page, _ = self.page()
+        page.day_end_input.setTime(QTime(14, 0))
+        self.assertEqual(page.timing_options.itemAt(0).widget().text(), "Skip lunch")
+        page.lunch_enabled_input.click()
+        page.class_duration_input.setValue(50)
+        self.assertIn("at least 6 slots", page.validation_label.text())
+        self.assertFalse(page.save_button.isEnabled())
+        self.assertEqual(page.timing_options.count(), 2)
+        page.timing_options.itemAt(1).widget().click()
+        self.assertEqual(page.day_start_input.time(), QTime(8, 35))
+        self.assertEqual(page.class_duration_input.value(), 50)
+        self.assertTrue(page.save_button.isEnabled())
+        page.day_start_input.setTime(QTime(9, 0))
+        page.timing_options.itemAt(0).widget().click()
+        self.assertEqual(page.class_duration_input.value(), 45)
+        self.assertEqual(page.day_end_input.time(), QTime(14, 0))
+        self.assertIn("1:55 PM", page.slot_summary_label.text())
+        self.assertEqual(page.timing_options.count(), 0)
+        self.assertTrue(schedule.get_schedule_settings().lunch_enabled)
+        self.assertTrue(page.save_button.isEnabled())
+        page.save_button.click()
+        updated = routine_entry_service.get_routine_entries(self.plan)[0]
+        self.assertEqual((updated.id, updated.slot_number, updated.end_time),
+                         (original.id, 6, time(13, 55)))
+
+    def test_no_lunch_column_in_batch_teacher_and_room_pdfs(self):
+        from tests.test_pdf_single_page import load_pdf
+        self.seed()
+        schedule.save_schedule_settings(time(9), time(14), 60, 0, lunch_enabled=False)
+        routine_entry_service.place_course_offering(
+            self.plan, self.semester, self.offering, self.room, "Sunday", 5)
+        for snapshot in (routine_pdf_snapshot(self.plan), teacher_pdf_snapshot(self.teacher, [self.plan]),
+                         room_pdf_snapshot(self.room, [self.plan])):
+            self.assertIsNone(snapshot["lunch_start"])
+            self.assertIsNone(snapshot["lunch_end"])
+            self.assertEqual(snapshot["slots"][-1].end_time, time(14))
+            document, buffer = load_pdf(build_routine_pdf(snapshot))
+            try:
+                self.assertNotIn("LUNCH", document.getAllText(0).text().upper())
+            finally:
+                document.close()
+                buffer.close()
 
     def test_independent_selection_empty_validation_reset_and_reopen(self):
         page, window = self.page()

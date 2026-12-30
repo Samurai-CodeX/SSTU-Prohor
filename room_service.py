@@ -1,8 +1,10 @@
+import re
+
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from database import SessionLocal
-from models import Department, Room
+from models import Course, CourseOffering, Department, Room, RoutineEntry
 from teacher_auth import require_admin
 
 
@@ -11,6 +13,36 @@ ROOM_TYPES = {
     "Lab",
     "Seminar Room",
 }
+
+
+def is_eee_lab(room):
+    return room.room_type == 'Lab' and ' '.join(room.room_name.casefold().split()) in {
+        'eee', 'eee lab', 'eee laboratory',
+    }
+
+
+def is_eee_course(course):
+    # CSE owns both CSE and EEE courses. Use the subject in codes like
+    # "0713 04 EEE 1202", falling back to the display code for numeric IDs.
+    for code in (course.full_code, course.display_code or ''):
+        subject = re.search(r'[A-Z]+', code.upper())
+        if subject:
+            return subject.group() == 'EEE'
+    return False
+
+
+def is_dld_course(course):
+    # Course numbers vary by curriculum. An automatically generated acronym
+    # alone could also match an unrelated course such as Data Link Design.
+    title = ' '.join(re.findall(r'\w+', course.title.casefold()))
+    return bool(re.fullmatch(r'(?:digital logic design|dld)(?: lab(?:oratory)?)?', title))
+
+
+def can_use_eee_lab(course):
+    return is_eee_course(course) or is_dld_course(course)
+
+
+EEE_LAB_RULE = 'Only EEE courses and Digital Logic Design (DLD) can use the EEE lab.'
 
 
 def room_supports_course(room, category):
@@ -161,10 +193,17 @@ def update_room(
             department_id,
         )
 
+        was_eee_lab = is_eee_lab(room)
         room.department_id = department_id
         room.building_name = clean_building_name
         room.room_name = clean_room_name
         room.room_type = clean_room_type
+
+        if not was_eee_lab and is_eee_lab(room):
+            scheduled = select(Course).join(CourseOffering).join(RoutineEntry).where(
+                RoutineEntry.room_id == room_id).distinct()
+            if any(not can_use_eee_lab(c) for c in session.scalars(scheduled)):
+                raise ValueError(f'{EEE_LAB_RULE} Move other classes first.')
 
         try:
             session.commit()

@@ -287,7 +287,39 @@ class TestShelfDragDrop(IsolatedDBTestCase):
             self.assertFalse(page.handle_offering_dropped(self.plan,self.theory,'Sunday',1))
         warning.assert_not_called()
         self.assertIn('Teacher',page.selection_label.text())
+        self.assertTrue(page.open_clash_button.isVisible())
+        self.assertTrue(page.show_times_button.isHidden())
         self.assertEqual(self.snapshot(),before)
+
+    def test_native_shelf_clash_offers_to_open_other_batch_only_on_release(self):
+        other, _ = self.other_plan(self.teacher, 'Sunday', 1)
+        page = self.page()
+        before = self.snapshot()
+        table = page.grid.table
+        self.send_drag(table, self.mime(), 0, 0)
+        self.assertTrue(page.clash_actions.isHidden())
+        event = self.send_drag(table, self.mime(), 0, 0, drop=True)
+        self.assertFalse(event.isAccepted())
+        self.assertTrue(page.open_clash_button.isVisible())
+        self.assertIn('Other 1', page.selection_label.text())
+        self.assertEqual(page.selected_plan_id, self.plan)
+        page.open_clash_button.click()
+        self.assertEqual(page.selected_plan_id, other)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_manual_teacher_clash_offers_to_open_other_batch(self):
+        other, _ = self.other_plan(self.teacher, 'Sunday', 1)
+        page = self.page()
+        before = self.snapshot()
+        with patch('generate_page.RoutineCellDialog') as editor, patch.object(QMessageBox, 'warning') as warning:
+            editor.return_value.exec.side_effect = [1, 0]
+            editor.return_value.selected_values.return_value = (self.theory, self.room)
+            page.handle_slot_clicked('Sunday', 1)
+        warning.assert_not_called()
+        self.assertTrue(page.open_clash_button.isVisible())
+        page.open_clash_button.click()
+        self.assertEqual(page.selected_plan_id, other)
+        self.assertEqual(self.snapshot(), before)
 
     def test_full_day_is_a_batch_clash_and_never_overwrites_a_class(self):
         third = teacher_service.create_teacher(self.department,'Third Teacher','T3')

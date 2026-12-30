@@ -16,7 +16,9 @@ from responsive_ui import ResponsiveDialog as QDialog
 from course_offering_service import get_course_offerings
 from course_service import get_courses
 from teacher_service import get_teachers
-from room_service import get_rooms, room_supports_course
+from database import SessionLocal
+from models import Semester
+from room_allocation import RoomAllocation
 from styles import PRIMARY_BUTTON_STYLE, CANCEL_BUTTON_STYLE, ACCENT_DIM, BG_INSET, BORDER, TEXT
 
 
@@ -108,11 +110,10 @@ class RoutineCellDialog(QDialog):
             if offering.semester_id == semester_id
         }
 
-        self.rooms = [
-            room
-            for room in get_rooms()
-            if room.department_id in (None, department_id)
-        ]
+        with SessionLocal() as session:
+            semester = session.get(Semester, semester_id)
+            self.batch_id = semester.batch_id if semester else None
+            self.allocation = RoomAllocation(session, department_id)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
@@ -194,10 +195,18 @@ class RoutineCellDialog(QDialog):
             "color: #a5b4fc; font-size: 12px;"
             " background: transparent; border: none;"
         )
-        form.addRow(make_field_label("Requirement:"), self.requirement_label)
+        form.addRow(make_field_label("Sessions:"), self.requirement_label)
 
         self.room_input = QComboBox()
+        self.room_input.setMinimumContentsLength(14)
+        self.room_input.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         form.addRow(make_field_label("Room:"), self.room_input)
+        self.room_suggestion = QLabel()
+        self.room_suggestion.setTextFormat(Qt.TextFormat.PlainText)
+        self.room_suggestion.setWordWrap(True)
+        self.room_suggestion.setStyleSheet(
+            "color: #94a3b8; font-size: 12px; background: transparent; border: none;")
+        form.addRow(make_field_label("Suggested:"), self.room_suggestion)
 
         layout.addWidget(form_frame)
 
@@ -265,13 +274,13 @@ class RoutineCellDialog(QDialog):
         self.update_course_details()
 
         room_index = self.room_input.findData(current_room_id)
-        if room_index >= 0:
+        if self.editing and room_index >= 0:
             self.room_input.setCurrentIndex(room_index)
 
     def update_course_details(self):
-        previous_room = self.room_input.currentData()
-
         self.room_input.clear()
+        self.room_suggestion.setText("—")
+        self.room_suggestion.setToolTip("")
         self.teacher_label.setText("—")
         self.requirement_label.setText("—")
 
@@ -305,40 +314,28 @@ class RoutineCellDialog(QDialog):
             f"{offering.consecutive_slots} slot(s)/session"
         )
 
+        suggestions = self.allocation.suggestions(self.batch_id, course)
+        suggested_ids = {room.id for room in suggestions}
+        names = [f"{room.building_name} / {room.room_name}" for room in suggestions]
+        summary = ", ".join(names[:2]) or "No room preference"
+        if len(names) > 2:
+            summary += f" (+{len(names) - 2})"
+        self.room_suggestion.setText(summary)
+        self.room_suggestion.setToolTip("\n".join(names))
         self.room_input.addItem("Assign room later", None)
-
-        for room in self.rooms:
-            if (
-                course.course_category == "Lab"
-                and not room_supports_course(room,'Lab')
-            ):
-                continue
-
+        for room in sorted(self.allocation.rooms.values(), key=lambda r: r.id not in suggested_ids):
+            suffix = " · Suggested" if room.id in suggested_ids else ""
             self.room_input.addItem(
-                f"{room.building_name} — "
-                f"{room.room_name} ({room.room_type})",
-                room.id,
-            )
-
-        index = self.room_input.findData(previous_room)
-        if index >= 0:
-            self.room_input.setCurrentIndex(index)
+                f"{room.building_name} — {room.room_name} ({room.room_type}){suffix}", room.id)
+        if suggestions:
+            self.room_input.setCurrentIndex(self.room_input.findData(suggestions[0].id))
 
         self.save_button.setEnabled(True)
-
-        if self.editing:
-            self.message_label.setText(
-                "Changes are checked against other batches in this Plan. "
-                "If there is a conflict, the original class stays. "
-                "For a consecutive class, the whole session is replaced "
-                "from its original starting slot."
-            )
-        else:
-            self.message_label.setText(
-                "Only this Batch/Semester's Offerings are shown. "
-                "Teacher and assigned Room conflicts are checked "
-                "within this Plan."
-            )
+        self.message_label.setText(
+            "Choose any department or shared room for this session. "
+            "Automatic scheduling keeps its own room rules. "
+            "The teacher and room must be free for the entire session."
+        )
 
     def selected_values(self):
         return (
