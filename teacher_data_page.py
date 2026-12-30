@@ -19,7 +19,6 @@ from ui_components import AppButton as QPushButton
 from department_service import get_departments
 from teacher_service import (
     create_teacher,
-    delete_teacher,
     get_teachers,
     update_teacher,
 )
@@ -162,9 +161,6 @@ class TeacherDataPage(QWidget):
         )
         self.teacher_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        self.teacher_table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
         )
 
         table_header = self.teacher_table.horizontalHeader()
@@ -317,38 +313,11 @@ class TeacherDataPage(QWidget):
             self.directory.refresh()
 
     def get_selected_teacher(self):
-        selected_rows = (
-            self.teacher_table
-            .selectionModel()
-            .selectedRows()
-        )
-
-        if not selected_rows:
-            QMessageBox.warning(
-                self,
-                "No Teacher Selected",
-                "Select a teacher from the table first.",
-            )
+        key = self.directory.selected_id()
+        if key is None:
+            QMessageBox.warning(self, "Select One Teacher", "Select exactly one teacher to edit.")
             return None
-
-        row = selected_rows[0].row()
-        teacher_id = int(
-            self.teacher_table.item(row, 0).text()
-        )
-
-        teacher = self.teacher_records.get(
-            teacher_id
-        )
-
-        if teacher is None:
-            QMessageBox.warning(
-                self,
-                "Teacher Not Found",
-                "The selected teacher could not be loaded.",
-            )
-            return None
-
-        return teacher
+        return self.teacher_records.get(int(key))
 
     def edit_selected_teacher(self):
         teacher = self.get_selected_teacher()
@@ -399,48 +368,15 @@ class TeacherDataPage(QWidget):
         self.teacher_name_input.setFocus()
 
     def delete_selected_teacher(self):
-        teacher = self.get_selected_teacher()
-
-        if teacher is None:
+        deleted = self.directory.delete_records(self.teacher_records, (1, 2, 3))
+        if not deleted:
             return
-
-        answer = QMessageBox.question(
-            self,
-            "Delete Teacher",
-            (
-                f"Delete teacher "
-                f"'{teacher.code} - {teacher.name}'?"
-            ),
-            QMessageBox.StandardButton.Yes
-            | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        try:
-            delete_teacher(teacher.id)
-
-        except ValueError as error:
-            QMessageBox.warning(
-                self,
-                "Cannot Delete Teacher",
-                str(error),
-            )
-            return
-
-        if self.selected_teacher_id == teacher.id:
+        if self.selected_teacher_id in deleted:
             self.reset_form()
-
         self.load_teachers()
         self.teachers_changed.emit()
-
-        QMessageBox.information(
-            self,
-            "Teacher Deleted",
-            "Teacher deleted successfully.",
-        )
+        message = "Teacher deleted successfully." if len(deleted) == 1 else f"{len(deleted)} teachers deleted."
+        QMessageBox.information(self, "Deleted", message)
 
     def save_teacher(self):
         department_id = (

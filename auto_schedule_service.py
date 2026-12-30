@@ -10,7 +10,6 @@ from database import SessionLocal
 from models import (
     Course,
     CourseOffering,
-    Room,
     RoutineEntry,
     RoutinePlan,
     Semester,
@@ -19,7 +18,7 @@ from models import (
 from routine_entry_service import _offering_sessions, _timing
 from schedule_service import get_working_days, valid_session_slots
 from teacher_auth import require_admin
-from room_service import room_supports_course
+from room_allocation import RoomAllocation
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +149,9 @@ def _schedule_plan_group(session, plans, *, clear_existing=True, require_complet
     other_entries = list(session.scalars(select(RoutineEntry).where(
         RoutineEntry.routine_plan_id.in_(external_scope),RoutineEntry.routine_plan_id.not_in(plan_map))).all())
     offerings, current_entries, fixed_entries = [], [], []
-    offering_plans, saved_sessions, fixed_blocks, rooms_by_plan = {}, {}, {}, {}
+    offering_plans, saved_sessions, fixed_blocks = {}, {}, {}
+    allocations = {dept: RoomAllocation(session, dept) for dept in {p.department_id for p in plans}}
+    candidates, fallback_rooms = {}, {}
     for plan in plans:
         offered = ensure_semester_course_offerings(session,plan.semester_id,plan.department_id)
         if not offered:
@@ -176,8 +177,18 @@ def _schedule_plan_group(session, plans, *, clear_existing=True, require_complet
                     or entry.day_of_week not in working_days or slot is None
                     or (entry.start_time,entry.end_time)!=(slot.start_time,slot.end_time)):
                 raise ValueError('A saved class no longer matches its offering or Schedule Settings. Resolve it before adding sessions.')
-        rooms_by_plan[plan.id] = list(session.scalars(select(Room).where(
-            (Room.department_id==plan.department_id) | Room.department_id.is_(None))).all())
+        allocation = allocations[plan.department_id]
+        for offering in offered:
+            course = allocation.courses[offering.course_id]
+            choices = allocation.choices(batches[plan.id], course)
+            candidates[offering.id] = [r.id for r in choices]
+            fallback_rooms[offering.id] = {
+                r.id for r in choices if allocation.active and allocation.is_fallback(batches[plan.id], course, r)
+            }
+        for entry in fixed:
+            offering = session.get(CourseOffering, entry.course_offering_id)
+            allocation.validate(batches[plan.id], allocation.courses[offering.course_id], entry.room_id,
+                                room_override=entry.room_override)
 
     # External reservations retain the existing alternative-plan scope for each batch.
     teacher_busy = {(plan.id,assigned_teacher(entry,assignments),entry.day_of_week,slot.number)
@@ -207,7 +218,7 @@ def _schedule_plan_group(session, plans, *, clear_existing=True, require_complet
                     if entry.room_id is not None:
                         room_busy.add((plan.id,entry.room_id,entry.day_of_week,slot.number))
     fixed_slots = {(entry.routine_plan_id,entry.day_of_week,entry.slot_number) for entry in fixed_entries}
-    all_rooms = {room.id:room for rooms in rooms_by_plan.values() for room in rooms}
+    all_rooms = {room.id:room for policy in allocations.values() for room in policy.rooms.values()}
     dedicated_labs = {room.id for room in all_rooms.values() if room.room_type=='Lab'}
     idle_bookings = {(assigned_teacher(entry,assignments),entry.day_of_week,slot.number)
         for entry in other_entries for slot in slots
@@ -265,7 +276,7 @@ def _schedule_plan_group(session, plans, *, clear_existing=True, require_complet
 
         # An unavailable room is a real constraint, not an invitation to
         # create a roomless class and claim that all sessions were placed.
-        cand_rooms = [room.id for room in rooms_by_plan[item['plan_id']] if room_supports_course(room,category)]
+        cand_rooms = candidates[item['offering_id']]
 
         cand_list = []
 
@@ -303,7 +314,12 @@ def _schedule_plan_group(session, plans, *, clear_existing=True, require_complet
             model.Add(sum(cand_list) == placed_vars[s_idx])
         else:
             model.Add(placed_vars[s_idx] == 0)
-            if not cand_rooms:
+            allocation = allocations[offering_plans[item['offering_id']].department_id]
+            if allocation.needs_eee_lab(allocation.courses[item['course_id']]):
+                item['reason'] = 'DLD Lab needs an EEE lab. Check lab and teacher availability for the whole session.'
+            elif allocation.required.get(item['course_id']):
+                item['reason'] = 'No available block fits the required room. Check Room Allocation and teacher availability.'
+            elif not cand_rooms:
                 kind = 'Classroom or Lab' if category == 'Lab' else 'teaching'
                 item['reason'] = (f'No {kind} room is configured for this department. '
                                   'Configure a suitable room in Academic Data → Rooms.')
@@ -441,7 +457,15 @@ def _schedule_plan_group(session, plans, *, clear_existing=True, require_complet
                           if sessions_to_schedule[idx]['category']=='Lab' and room not in dedicated_labs)
     preference_bound = (15 * total_sessions + 3 * len(idle_slots) + 2 * len(teacher_idle_slots)
                         + (max(slot_numbers)+1) * len(sessions_to_schedule))
+    # One more scheduled session always outweighs all room and timing costs.
+    # Among complete schedules prefer home classrooms before polishing gaps.
+    fallback = [v for (idx, _day, _start, room), v in cand_vars.items()
+                if room in fallback_rooms[sessions_to_schedule[idx]['offering_id']]]
+    home_weight = preference_bound + 1
+    if fallback:
+        preference_bound += len(sessions_to_schedule) * home_weight
     obj_expr = (sum(placed_vars.values()) * (preference_bound + 1)
+                - home_weight * sum(fallback)
                 - 15 * sum(offering_day_penalties) - 3 * sum(idle_slots)
                 - 2 * sum(teacher_idle_slots) - early_cost - shared_lab_cost)
 

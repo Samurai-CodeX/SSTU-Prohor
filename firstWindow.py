@@ -1,4 +1,5 @@
 import sys
+from typing import TypeVar
 from sqlalchemy.exc import SQLAlchemyError
 from data_sync import AcademicDataWatcher, capture_view_state
 
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMessageBox,
+    QScrollArea,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -43,14 +45,25 @@ from styles import APP_STYLE, SIDEBAR_STYLE, SECONDARY, MUTED
 from database import init_db
 from overview_page import create_overview_page
 from academic_data_page import create_academic_data_page
+from course_data_page import CourseDataPage
+from course_offering_data_page import CourseOfferingDataPage
+from department_batch_setup_page import DepartmentBatchSetupPage
 from generate_page import create_generate_page
+from room_data_page import RoomDataPage
 from routines_page import create_routines_page
+from teacher_data_page import TeacherDataPage
 from teacher_auth import ROLE_ADMIN
 from teacher_auth_page import create_teacher_auth_page
 
 
+AcademicPage = TypeVar('AcademicPage', bound=QWidget)
+
+
 class MainWindow(QWidget):
     def __init__(self):
+        app = QApplication.instance()
+        if not isinstance(app, QApplication):
+            raise RuntimeError("MainWindow requires a QApplication instance.")
         super().__init__()
         from theme_manager import install_theme
         self.theme_manager = install_theme()
@@ -65,8 +78,8 @@ class MainWindow(QWidget):
         # Run dependency probes (OR-Tools, SQLAlchemy, ReportLab, Storage)
         self.probe_results = run_all_probes()
         self.setWindowTitle(APP_NAME)
-        QApplication.instance().setApplicationName(APP_NAME)
-        QApplication.instance().setApplicationVersion(app_metadata.APP_VERSION)
+        app.setApplicationName(APP_NAME)
+        app.setApplicationVersion(app_metadata.APP_VERSION)
         logo_path = get_logo_path()
         if logo_path.exists():
             self.setWindowIcon(QIcon(str(logo_path)))
@@ -82,7 +95,7 @@ class MainWindow(QWidget):
         self._database_watcher = AcademicDataWatcher(self)
         self._database_watcher.changed.connect(self._on_database_changed)
         prepare_page(self)
-        QApplication.instance()._responsive_ui.fonts_changed.connect(self._sync_sidebar_width)
+        getattr(app, '_responsive_ui').fonts_changed.connect(self._sync_sidebar_width)
         self._sync_sidebar_width()
         fit_dialog(self)
 
@@ -263,6 +276,7 @@ class MainWindow(QWidget):
         footer_layout.setContentsMargins(12, 0, 12, 16)
         footer_layout.setSpacing(6)
         self._sidebar_footer = footer
+        self._sidebar_footer_layout = footer_layout
         self.theme_button = QPushButton()
         self.theme_button.setObjectName('themeToggle')
         self.theme_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -389,7 +403,7 @@ class MainWindow(QWidget):
         self._sidebar_credit.setVisible(not collapsed)
         self._sidebar_version.setVisible(not collapsed)
         self._sidebar_compact_footer.setVisible(collapsed)
-        self._sidebar_footer.layout().setContentsMargins(8 if collapsed else 12, 0, 8 if collapsed else 12, 16)
+        self._sidebar_footer_layout.setContentsMargins(8 if collapsed else 12, 0, 8 if collapsed else 12, 16)
 
         self._sidebar_icon.setIconSize(QSize(36,36) if collapsed else QSize(48,48))
         self._sidebar_icon.setToolTip('Expand sidebar' if collapsed else APP_NAME)
@@ -476,6 +490,15 @@ class MainWindow(QWidget):
             self.overview_page.refresh_dashboard_data()
             self.routines_page.refresh_routines()
 
+    def _academic_page(self, index: int, page_type: type[AcademicPage]) -> AcademicPage:
+        scroll = self.academic_data_page.tabs.widget(index)
+        if not isinstance(scroll, QScrollArea):
+            raise RuntimeError(f"Academic tab {index} must contain a scroll area.")
+        page = scroll.widget()
+        if not isinstance(page, page_type):
+            raise RuntimeError(f"Academic tab {index} must contain {page_type.__name__}.")
+        return page
+
     def _sync_academic_data(self, kind='all'):
         """Reload dependent caches after a successful academic-data commit."""
         if not self._can_access_page(1):
@@ -494,13 +517,17 @@ class MainWindow(QWidget):
         restore = capture_view_state(self)
         try:
             if kind in ('structure', 'all'):
-                for index, loader in ((1, 'load_teachers'), (2, 'load_courses'), (4, 'load_rooms')):
-                    page = self.academic_data_page.tabs.widget(index).widget()
+                for index, page_type, loader in (
+                    (1, TeacherDataPage, 'load_teachers'),
+                    (2, CourseDataPage, 'load_courses'),
+                    (4, RoomDataPage, 'load_rooms'),
+                ):
+                    page = self._academic_page(index, page_type)
                     page.load_departments()
                     getattr(page, loader)()
             if kind == 'all':
-                self.academic_data_page.tabs.widget(0).widget().load_all_data()
-            offering_page = self.academic_data_page.tabs.widget(3).widget()
+                self._academic_page(0, DepartmentBatchSetupPage).load_all_data()
+            offering_page = self._academic_page(3, CourseOfferingDataPage)
             offering_page.load_reference_data()
             offering_page.load_semester_options()
             offering_page.load_offerings()
@@ -548,12 +575,16 @@ class MainWindow(QWidget):
         if teacher is None or teacher.role != ROLE_ADMIN:
             # Discard admin-only browse snapshots before another role can see
             # any retained filter options. Login/Profile/About have no filters.
-            for index in (1,2,3,4):
-                page = self.academic_data_page.tabs.widget(index).widget()
-                if hasattr(page,'directory'):
-                    page.directory.filters.set_records([])
-                    page.directory.filters.clear()
-            hierarchy = self.academic_data_page.tabs.widget(0).widget().hierarchy
+            for index, page_type in (
+                (1, TeacherDataPage), (2, CourseDataPage),
+                (3, CourseOfferingDataPage), (4, RoomDataPage),
+            ):
+                page = self._academic_page(index, page_type)
+                directory = getattr(page, 'directory', None)
+                if directory is not None:
+                    directory.filters.set_records([])
+                    directory.filters.clear()
+            hierarchy = getattr(self._academic_page(0, DepartmentBatchSetupPage), 'hierarchy')
             for toolbar in (hierarchy.filters,self.generate_page.plan_filters,
                             self.generate_page.grid.filters,self.generate_page.shelf.filters):
                 toolbar.set_records([])
@@ -651,8 +682,9 @@ class MainWindow(QWidget):
             previous_effect = self._page_anim.targetObject()
             if previous_effect is not None:
                 previous_page = previous_effect.parent()
-                if previous_page is not None and previous_page.graphicsEffect() is previous_effect:
-                    previous_page.setGraphicsEffect(None)
+                if isinstance(previous_page, QWidget) and previous_page.graphicsEffect() is previous_effect:
+                    # Qt accepts a null effect to remove it; PySide's stub omits None.
+                    previous_page.setGraphicsEffect(None)  # pyright: ignore[reportArgumentType]
             self._page_anim.deleteLater()
 
         # Prepare opacity effect on target before switching
@@ -668,7 +700,9 @@ class MainWindow(QWidget):
         self._page_anim.setStartValue(0.0)
         self._page_anim.setEndValue(1.0)
         self._page_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._page_anim.finished.connect(lambda: target.setGraphicsEffect(None))
+        self._page_anim.finished.connect(
+            lambda: target.setGraphicsEffect(None)  # pyright: ignore[reportArgumentType]
+        )
         self._page_anim.start()
 
     def _confirm_close(self):

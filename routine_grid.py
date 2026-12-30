@@ -224,7 +224,9 @@ class DragDropTableWidget(QTableWidget):
             event.ignore()
             return
         self._scroll_timer.start()
-        if feedback["valid"]:
+        # Allow release on a teacher conflict to offer a resolution. The drop
+        # itself stays rejected until the timetable is free.
+        if feedback["valid"] or feedback.get("teacher_clash"):
             event.setDropAction(Qt.DropAction.MoveAction if feedback["mode"] == "move" else Qt.DropAction.CopyAction)
             event.accept()
         else:
@@ -241,6 +243,11 @@ class DragDropTableWidget(QTableWidget):
             row, col = self.rowAt(position.y()), self.columnAt(position.x())
             feedback = self._show_target(payload, position, fresh=True)
             if not feedback["valid"]:
+                if feedback.get("teacher_clash"):
+                    self.clear_drop_feedback()
+                    event.ignore()
+                    self.parent_grid.teacher_clash.emit(feedback["teacher_clash"])
+                    return
                 raise ValueError(feedback["reason"])
             day = self.parent_grid.working_days[row]
             slot = self.parent_grid.slots[col].number
@@ -402,6 +409,7 @@ class DragDropTableWidget(QTableWidget):
 
 class RoutineGrid(QWidget):
     slot_clicked = Signal(str, int)
+    teacher_clash = Signal(object)
     session_moved = Signal(str, int, str, int)  # src_day, src_slot, dst_day, dst_slot
     offering_dropped = Signal(int, int, str, int)
     drop_rejected = Signal(str)

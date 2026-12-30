@@ -97,6 +97,90 @@ class TestOfferingTeacherIntegrity(IsolatedDBTestCase):
         window.show();self.settle()
         return window
 
+    def test_course_delete_requires_current_admin_and_exact_review(self):
+        review = courses.preview_course_deletion(self.java)
+        self.assertEqual(len(review.offerings), 2)
+        with self.assertRaisesRegex(ValueError, 'confirm'):
+            courses.delete_course(self.java)
+        set_active_account(self.wadud_account)
+        with self.assertRaises(AuthorizationError):
+            courses.preview_course_deletion(self.java)
+        with self.assertRaises(AuthorizationError):
+            courses.delete_course(self.java, confirmed=review, return_to_draft=True)
+        set_active_account(self.admin)
+        entries.place_course_offering(self.plan, self.sem, self.off, self.room, 'Sunday', 1)
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            courses.delete_course(self.java, confirmed=review)
+        self.assertEqual(len(self.raw_entries()), 1)
+        self.assertEqual(len(offerings.get_course_offerings()), 2)
+
+    def test_confirmed_course_delete_with_unscheduled_offerings_keeps_plans(self):
+        review = courses.preview_course_deletion(self.java)
+        courses.delete_course(self.java, confirmed=review)
+        self.assertFalse(offerings.get_course_offerings())
+        self.assertNotIn(self.java, {c.id for c in courses.get_courses()})
+        self.assertEqual({p.id for p in plans.get_routine_plans()}, {self.plan, self.other_plan})
+
+    def test_course_delete_only_removes_its_offerings_and_slots_across_batches(self):
+        entries.place_course_offering(self.plan, self.sem, self.off, self.room, 'Sunday', 1)
+        entries.place_course_offering(self.other_plan, self.other_sem, self.other_off, self.room2, 'Sunday', 1)
+        lab = offerings.create_course_offering(self.sem, self.lab, self.munna, 1, 2)
+        entries.place_course_offering(self.plan, self.sem, lab, self.lab_room, 'Monday', 1)
+        keep = [row for row in self.raw_entries() if row[2] == lab]
+        review = courses.preview_course_deletion(self.java)
+        self.assertEqual(len(review.slots), 2)
+        courses.delete_course(self.java, confirmed=review)
+        self.assertEqual(self.raw_entries(), keep)
+        self.assertEqual([o.id for o in offerings.get_course_offerings()], [lab])
+        self.assertEqual({c.id for c in courses.get_courses()}, {self.lab, self.unoffered})
+        self.assertEqual({p.id for p in plans.get_routine_plans()}, {self.plan, self.other_plan})
+
+    def test_failed_course_delete_rolls_back_unpublishing_and_slot_removal(self):
+        entries.place_course_offering(self.plan, self.sem, self.off, self.room, 'Sunday', 1)
+        plans.publish_routine_plan(self.plan)
+        review = courses.preview_course_deletion(self.java)
+        before = self.raw_entries()
+        with self.assertRaisesRegex(ValueError, 'Draft'):
+            courses.delete_course(self.java, confirmed=review)
+        with database.engine.begin() as connection:
+            connection.exec_driver_sql("""CREATE TRIGGER block_course_delete BEFORE DELETE ON courses
+                BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+        with self.assertRaisesRegex(ValueError, 'No changes'):
+            courses.delete_course(self.java, confirmed=review, return_to_draft=True)
+        self.assertEqual(courses.preview_course_deletion(self.java), review)
+        self.assertEqual(self.raw_entries(), before)
+
+    def test_bulk_delete_requires_admin_and_an_unchanged_complete_review(self):
+        ids = [self.lab, self.unoffered]
+        with self.assertRaisesRegex(ValueError, 'at least one'):
+            courses.preview_course_deletion([])
+        with self.assertRaisesRegex(ValueError, 'confirm'):
+            courses.delete_course(ids)
+        review = courses.preview_course_deletion(ids)
+        self.assertEqual(review, courses.preview_course_deletion([*reversed(ids), self.lab]))
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            courses.delete_course([self.lab, self.java], confirmed=review)
+        set_active_account(self.wadud_account)
+        with self.assertRaises(AuthorizationError):
+            courses.delete_course(ids, confirmed=review)
+        set_active_account(self.admin)
+        offerings.create_course_offering(self.sem, self.lab, self.munna, 1, 2)
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            courses.delete_course(ids, confirmed=review)
+        self.assertEqual({c.id for c in courses.get_courses()}, {*ids, self.java})
+
+    def test_bulk_delete_failure_rolls_back_every_course_and_link(self):
+        entries.place_course_offering(self.plan, self.sem, self.off, self.room, 'Sunday', 1)
+        plans.publish_routine_plan(self.plan)
+        ids = [self.java, self.lab]
+        review = courses.preview_course_deletion(ids)
+        with database.engine.begin() as connection:
+            connection.exec_driver_sql(f"""CREATE TRIGGER block_second BEFORE DELETE ON courses
+                WHEN OLD.id = {self.lab} BEGIN SELECT RAISE(ABORT, 'test failure'); END""")
+        with self.assertRaisesRegex(ValueError, 'No changes'):
+            courses.delete_course(ids, confirmed=review, return_to_draft=True)
+        self.assertEqual(courses.preview_course_deletion(ids), review)
+
     def test_generator_never_invents_copies_or_reassigns_offerings(self):
         before = [(o.id,o.semester_id,o.course_id,o.teacher_id,o.weekly_sessions,o.consecutive_slots) for o in offerings.get_course_offerings()]
         result = scheduler.auto_schedule_routine_plan(self.plan)

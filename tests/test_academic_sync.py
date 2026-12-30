@@ -3,9 +3,9 @@ from tests.isolated_db import IsolatedDBTestCase
 
 from unittest.mock import patch
 import sqlite3
-from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer, Qt
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QCheckBox, QMessageBox
 
 import batch_service
 import course_service
@@ -76,6 +76,136 @@ class TestAcademicSync(IsolatedDBTestCase):
             self.settle()
             warning.assert_not_called()
 
+    def confirm_course_delete(self, page, *actions):
+        self.assertTrue(page.delete_button.isEnabled())
+        pending = list(actions)
+        prompts = []
+
+        def click(dialog):
+            cancel = dialog.button(QMessageBox.StandardButton.Cancel)
+            prompts.append((dialog.informativeText(), dialog.defaultButton() == cancel))
+            action = pending.pop(0)
+            button = next((b for b in dialog.buttons() if b.text() == action), cancel)
+            button.click()
+
+        run_dialog = QMessageBox.exec
+
+        def respond(dialog):
+            QTimer.singleShot(0, lambda: click(dialog))
+            return run_dialog(dialog)
+
+        with patch.object(QMessageBox, 'exec', respond):
+            self.save(page.delete_button.click)
+        self.assertFalse(pending)
+        self.assertTrue(all(default_cancel for _, default_cancel in prompts))
+        return [details for details, _ in prompts]
+
+    def test_published_course_delete_needs_both_confirmations_and_refreshes_views(self):
+        routine_plan_service.publish_routine_plan(self.plan)
+        self.win._navigate_to(2)
+        self.win.academic_data_page.tabs.setCurrentIndex(2)
+        self.settle()
+        page = self.page(2)
+        page.directory.select_id(str(self.course))
+        changed = QSignalSpy(page.courses_changed)
+        review = course_service.preview_course_deletion(self.course)
+        self.confirm_course_delete(page, 'Cancel')
+        prompts = self.confirm_course_delete(page, 'Continue', 'Cancel')
+        self.assertEqual(changed.count(), 0)
+        self.assertEqual(course_service.preview_course_deletion(self.course), review)
+        self.assertIn('Scheduled slots to remove: 1', prompts[0])
+        self.assertIn('Current Routine', prompts[-1])
+        self.confirm_course_delete(page, 'Continue', 'Return to Draft and Delete')
+        self.assertEqual(changed.count(), 1)
+        self.assertNotIn(self.course, page.course_records)
+        self.assertNotIn(self.off, self.page(3).offering_records)
+        self.assertNotIn(self.off, self.builder.shelf.cards_by_id)
+        self.assertEqual(self.builder.plan_records[self.plan].status, 'Draft')
+        self.assertFalse(routine_entry_service.get_routine_entries(self.plan))
+
+    def test_bulk_course_checkboxes_filter_reload_and_delete_shared_routine(self):
+        second = course_service.create_course(self.dept, 'CSE-102', 'CSE 102', 'Networks', 3, 'Core Course', 'Theory')
+        keep = course_service.create_course(self.dept, 'CSE-103', 'CSE 103', 'Graphics', 3, 'Core Course', 'Theory')
+        off = course_offering_service.create_course_offering(self.sem, second, self.other_teacher, 1, 1)
+        routine_entry_service.place_course_offering(self.plan, self.sem, off, self.room, 'Monday', 1)
+        routine_plan_service.publish_routine_plan(self.plan)
+        self.settle()
+        page = self.page(2)
+        page.load_courses()
+        table = page.course_table
+        changed = QSignalSpy(page.courses_changed)
+
+        def checkbox(course):
+            row = next(r for r in range(table.rowCount()) if table.item(r, 0).text() == str(course))
+            return table.cellWidget(row, page.SELECT_COLUMN).findChild(QCheckBox)
+
+        checkbox(self.course).click()
+        checkbox(second).click()
+        self.assertFalse(page.edit_button.isEnabled())
+        self.assertIn('(2)', page.delete_button.text())
+        page.load_courses()
+        self.assertTrue(checkbox(self.course).isChecked() and checkbox(second).isChecked())
+        page.directory.search.setText('Programming')
+        QTest.qWait(300)
+        self.assertEqual(page.directory.selected_id(), str(self.course))
+        self.assertTrue(page.edit_button.isEnabled())
+        page.directory.search.clear()
+        QTest.qWait(300)
+        self.assertFalse(checkbox(second).isChecked())
+        checkbox(second).click()
+        review = course_service.preview_course_deletion([self.course, second])
+        prompts = self.confirm_course_delete(page, 'Continue', 'Cancel')
+        self.assertIn('CSE-101', prompts[0])
+        self.assertIn('CSE-102', prompts[0])
+        self.assertNotIn('CSE-103', prompts[0])
+        self.assertIn('Scheduled slots to remove: 2', prompts[0])
+        self.assertEqual(prompts[1].count('Current Routine'), 1)
+        self.assertEqual(course_service.preview_course_deletion([self.course, second]), review)
+        self.assertEqual(changed.count(), 0)
+        self.confirm_course_delete(page, 'Continue', 'Return to Draft and Delete')
+        self.assertEqual(changed.count(), 1)
+        self.assertEqual(set(page.course_records), {keep})
+        self.assertFalse(page.delete_button.isEnabled())
+        self.assertFalse(checkbox(keep).isChecked())
+        self.assertFalse(self.page(3).offering_records)
+        self.assertFalse(routine_entry_service.get_routine_entries(self.plan))
+        self.assertEqual(self.builder.plan_records[self.plan].status, 'Draft')
+
+    def test_course_range_and_filtered_select_all_delete_only_visible_courses(self):
+        for code in ('100', '102'):
+            course_service.create_course(self.dept, f'CSE-{code}', f'CSE {code}', f'Elective {code}',
+                                         3, 'Elective', 'Theory')
+        self.win._navigate_to(2)
+        self.win.academic_data_page.tabs.setCurrentIndex(2)
+        self.settle()
+        page = self.page(2)
+        page.load_courses()
+        table = page.course_table
+
+        def click_row(row, modifiers=Qt.KeyboardModifier.NoModifier):
+            point = table.visualItemRect(table.item(row, 2)).center()
+            QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, modifiers, point)
+
+        click_row(0)
+        click_row(2, Qt.KeyboardModifier.ShiftModifier)
+        self.assertEqual(len(page.directory.selected_ids()), 3)
+        for row in range(3):
+            self.assertTrue(table.cellWidget(row, page.SELECT_COLUMN).findChild(QCheckBox).isChecked())
+        page.directory.select_id(str(self.course))
+        self.assertEqual(page.directory.selected_ids(), [str(self.course)])
+        QTest.keyRelease(table, Qt.Key.Key_Shift)
+        page.directory.search.setText('Elective')
+        QTest.qWait(300)
+        table.clearSelection()
+        table.selectAll()
+        self.assertEqual(len(page.directory.selected_ids()), 2)
+        page.directory.search.clear()
+        QTest.qWait(300)
+        self.assertEqual(len(page.directory.selected_ids()), 2)
+        self.confirm_course_delete(page, 'Delete 2 Courses')
+        self.assertEqual(set(page.course_records), {self.course})
+        self.assertIn(self.off, self.page(3).offering_records)
+
     def test_department_add_edit_delete_updates_all_dependent_caches_and_kpis(self):
         setup = self.page(0)
         setup.hierarchy.open_editor('department')
@@ -113,6 +243,21 @@ class TestAcademicSync(IsolatedDBTestCase):
         self.assertIn('2-2',self.builder.plan_heading.text())
         self.assertIn('2-2',self.page(3).semester_input.currentText())
         self.assertEqual(self.win.routines_page.semesters[self.sem].year_number,2)
+
+    def test_deleting_batch_closes_its_open_semester_editor_and_draft(self):
+        setup = self.page(0)
+        setup.hierarchy.open_editor('semester', self.sem)
+        with patch.object(QMessageBox, 'exec', return_value=QMessageBox.StandardButton.Yes):
+            self.save(lambda: setup.delete_context('batch', self.batch))
+        self.assertIsNone(setup.hierarchy.active_editor)
+        self.assertNotIn(self.batch, setup.batch_records)
+        self.assertNotIn(self.sem, setup.semester_records)
+        self.assertNotIn(self.off, self.page(3).offering_records)
+        self.assertNotIn(self.plan, self.win.routines_page.plans)
+        self.assertNotIn(self.plan, self.builder.plan_records)
+        self.assertIsNone(self.builder.selected_plan_id)
+        self.assertIsNone(self.builder.grid.plan_id)
+        self.assertEqual(self.builder.pages.currentIndex(), 0)
 
     def test_batch_and_semester_creation_and_deletion_update_existing_dropdowns(self):
         setup = self.page(0)

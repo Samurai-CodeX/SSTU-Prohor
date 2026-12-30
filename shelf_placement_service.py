@@ -3,16 +3,16 @@ from datetime import datetime
 from sqlalchemy import select, text
 
 from database import SessionLocal
-from models import Batch, Course, CourseOffering, Room, RoutineEntry, RoutinePlan, Semester, Teacher
+from models import Batch, Course, CourseOffering, RoutineEntry, RoutinePlan, Semester, Teacher
 from offering_assignment_service import assignment_map, assigned_teacher
 from schedule_service import get_working_days, valid_session_slots
 from teacher_auth import require_admin
-from room_service import room_supports_course
+from room_allocation import RoomAllocation
 
 
 def save_shelf_session(plan_id,semester_id,offering_id,day,slot_number,*,moving_entry_id=None,dry_run=False):
     from routine_entry_service import (_timing, _class_entries, _offering_sessions,
-                                      _check_other_batch_conflicts, _cascading_swap_layout)
+                                      _room_for_destination, _cascading_swap_layout)
     require_admin()
     with SessionLocal() as session:
         session.execute(text('BEGIN' if dry_run else 'BEGIN IMMEDIATE'))
@@ -61,9 +61,9 @@ def save_shelf_session(plan_id,semester_id,offering_id,day,slot_number,*,moving_
                     raise
                 raise ValueError('Batch clash: '+str(error)) from error
             updates = [(e,dict(routine_plan_id=plan.id,semester_id=semester_id,
-                        course_offering_id=e.course_offering_id,teacher_id=t,room_id=e.room_id,
+                        course_offering_id=e.course_offering_id,teacher_id=t,room_id=room,
                         day_of_week=d,slot_number=s.number,start_time=s.start_time,end_time=s.end_time))
-                       for e,d,s,t in swaps]
+                       for e,d,s,t,room in swaps]
             selected_start = min((fields['slot_number'] for e,fields in updates if e.id in source_ids),default=slot_number)
         else:
             assignments = assignment_map(session)
@@ -89,14 +89,11 @@ def save_shelf_session(plan_id,semester_id,offering_id,day,slot_number,*,moving_
             if incoming_span is None:
                 incoming_span = next((c for c in candidates if c[0].number>=anchor),candidates[-1])
             anchor = incoming_span[0].number
-            # Rooms remain descriptive for this manual workflow: prefer a free
-            # suitable room, but a room reservation never rejects a shelf drag.
+            allocation = RoomAllocation(session, plan.department_id)
             room_id = source[0].room_id if source else None
-            if not source:
-                rooms = [r for r in session.scalars(select(Room).where(
-                    (Room.department_id==plan.department_id) | Room.department_id.is_(None)).order_by(Room.id)).all()
-                    if room_supports_course(r,course.course_category)]
-                rooms.sort(key=lambda r:(course.course_category == 'Lab' and r.room_type != 'Lab',r.id))
+            # Keep the optional-room shelf workflow for unconfigured departments.
+            if not source and not allocation.active:
+                rooms = allocation.choices(batch.id, course)
                 busy = set(session.scalars(select(RoutineEntry.room_id).where(
                     RoutineEntry.day_of_week==day,RoutineEntry.start_time<incoming_span[-1].end_time,
                     RoutineEntry.end_time>incoming_span[0].start_time)).all())
@@ -122,7 +119,10 @@ def save_shelf_session(plan_id,semester_id,offering_id,day,slot_number,*,moving_
                 changed = (incoming or [e.slot_number for e in block]!=[s.number for s in destination]
                            or any(e.start_time!=s.start_time or e.end_time!=s.end_time for e,s in zip(block,destination)))
                 if changed:
-                    _check_other_batch_conflicts(session,plan.id,assigned,block_room,day,destination,check_rooms=False)
+                    block_room = _room_for_destination(
+                        session, plan, allocation, offering.id if incoming else block[0].course_offering_id,
+                        assigned, block_room, day, destination, check_rooms=False,
+                        room_override=bool(block and block[0].room_override))
                     for index,s in enumerate(destination):
                         entry = block[index] if index<len(block) else None
                         updates.append((entry,dict(routine_plan_id=plan.id,semester_id=semester_id,

@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QFormLayout,
     QGroupBox,
+    QCheckBox,
     QTimeEdit,
     QSpinBox,
 )
@@ -28,6 +29,7 @@ from schedule_service import (
     generate_slots,
     get_schedule_settings,
     get_working_days,
+    preview_slot_change,
     save_schedule_settings,
     validate_working_day_change,
 )
@@ -38,6 +40,7 @@ from styles import (
     SECTION_TITLE_STYLE,
     DAY_BUTTON_STYLE,
     SUCCESS_TEXT,
+    schedule_checkbox_style,
 )
 from teacher_auth import AuthError, ROLE_ADMIN, get_active_account
 
@@ -238,6 +241,10 @@ class ScheduleSettingsPage(QWidget):
         self.short_break_input.setRange(0,120)
         self.short_break_input.setSuffix(" minutes")
         breaks.addRow("Short break",self.short_break_input)
+        self.lunch_enabled_input = QCheckBox("Include lunch break")
+        self.lunch_enabled_input.setStyleSheet(schedule_checkbox_style())
+        breaks.addRow(self.lunch_enabled_input)
+        self.breaks_form = breaks
         self.lunch_start_input = QTimeEdit()
         self.lunch_start_input.setDisplayFormat("h:mm AP")
         breaks.addRow("Lunch starts",self.lunch_start_input)
@@ -250,6 +257,8 @@ class ScheduleSettingsPage(QWidget):
         self.validation_label.setStyleSheet(ERROR_STYLE)
         self.validation_label.hide()
         layout.addWidget(self.validation_label)
+        self.timing_options = QVBoxLayout()
+        layout.addLayout(self.timing_options)
         actions = ResponsiveRow(breakpoint=0)
         self.reset_button = action_button("Reset")
         self.reset_button.clicked.connect(self.load_saved_settings)
@@ -287,11 +296,9 @@ class ScheduleSettingsPage(QWidget):
             self.slot_summary_label
         )
 
-        morning_label = QLabel("Before Lunch")
-        morning_label.setStyleSheet(
-            SECTION_LABEL_STYLE
-        )
-        preview_layout.addWidget(morning_label)
+        self.morning_label = QLabel()
+        self.morning_label.setStyleSheet(SECTION_LABEL_STYLE)
+        preview_layout.addWidget(self.morning_label)
 
         self.morning_slots_layout = CardLayout(card_width=180, max_columns=2)
         self.morning_slots_layout.setSpacing(8)
@@ -311,13 +318,9 @@ class ScheduleSettingsPage(QWidget):
             self.lunch_preview_label
         )
 
-        afternoon_label = QLabel("After Lunch")
-        afternoon_label.setStyleSheet(
-            SECTION_LABEL_STYLE
-        )
-        preview_layout.addWidget(
-            afternoon_label
-        )
+        self.afternoon_label = QLabel("After Lunch")
+        self.afternoon_label.setStyleSheet(SECTION_LABEL_STYLE)
+        preview_layout.addWidget(self.afternoon_label)
 
         self.afternoon_slots_layout = CardLayout(card_width=180, max_columns=2)
         self.afternoon_slots_layout.setSpacing(8)
@@ -338,6 +341,7 @@ class ScheduleSettingsPage(QWidget):
         return preview_card
 
     def connect_input_signals(self):
+        self.lunch_enabled_input.toggled.connect(self.handle_input_change)
         time_inputs = [
             self.day_start_input,
             self.day_end_input,
@@ -413,6 +417,7 @@ class ScheduleSettingsPage(QWidget):
         self.short_break_input.setValue(
             short_break
         )
+        self.lunch_enabled_input.setChecked(settings is None or settings.lunch_enabled)
         self.lunch_start_input.setTime(
             python_time_to_qtime(lunch_start)
         )
@@ -438,7 +443,7 @@ class ScheduleSettingsPage(QWidget):
         allowed = self._can_edit()
         controls = [*self.day_buttons.values(), self.day_start_input, self.day_end_input,
                     self.class_duration_input, self.short_break_input,
-                    self.lunch_start_input, self.lunch_end_input, self.reset_button]
+                    self.lunch_enabled_input, self.reset_button]
         for control in controls:
             control.setEnabled(allowed)
 
@@ -462,6 +467,7 @@ class ScheduleSettingsPage(QWidget):
             "short_break_minutes": (
                 self.short_break_input.value()
             ),
+            "lunch_enabled": self.lunch_enabled_input.isChecked(),
             "lunch_start": qtime_to_python(
                 self.lunch_start_input.time()
             ),
@@ -483,8 +489,34 @@ class ScheduleSettingsPage(QWidget):
 
         self.update_preview()
 
+    def preview_timing_option(self, changes):
+        if not self._can_edit():
+            return
+        self.loading_values = True
+        try:
+            if "day_start" in changes:
+                self.day_start_input.setTime(python_time_to_qtime(changes["day_start"]))
+            if "class_duration_minutes" in changes:
+                self.class_duration_input.setValue(changes["class_duration_minutes"])
+            if "short_break_minutes" in changes:
+                self.short_break_input.setValue(changes["short_break_minutes"])
+            if "lunch_enabled" in changes:
+                self.lunch_enabled_input.setChecked(changes["lunch_enabled"])
+        finally:
+            self.loading_values = False
+        self.handle_input_change()
+
     def update_preview(self):
+        from ui_components import action_button
+        self.clear_layout(self.timing_options)
         values = self.get_input_values()
+        lunch_enabled = values["lunch_enabled"]
+        for field in (self.lunch_start_input, self.lunch_end_input):
+            self.breaks_form.setRowVisible(field, lunch_enabled)
+            field.setEnabled(lunch_enabled and self._can_edit())
+        self.morning_label.setText("Before Lunch" if lunch_enabled else "Class slots")
+        self.afternoon_label.setVisible(lunch_enabled)
+        self.lunch_preview_label.setVisible(lunch_enabled)
         working_days = values.pop("working_days")
         count = len(working_days)
         self.working_days_summary.setText(f"{count} working {'day' if count == 1 else 'days'} selected")
@@ -500,6 +532,7 @@ class ScheduleSettingsPage(QWidget):
             slots = generate_slots(**values)
 
         except ValueError as error:
+            self.lunch_preview_label.hide()
             self.validation_label.setText(
                 str(error)
             )
@@ -521,23 +554,37 @@ class ScheduleSettingsPage(QWidget):
             )
             return
 
-        self.validation_label.hide()
-        self.save_button.setEnabled(not day_error and self._can_edit())
+        warning, options = "", []
+        if not day_error and self._can_edit():
+            try:
+                warning, options = preview_slot_change(slots, values)
+            except SQLAlchemyError as error:
+                warning = str(error)
+        if options:
+            warning += " Preview an option below, then save."
+        self.validation_label.setText(warning)
+        self.validation_label.setVisible(bool(warning))
+        for label, changes in options:
+            button = action_button(label)
+            button.clicked.connect(lambda checked=False, values=changes: self.preview_timing_option(values))
+            self.timing_options.addWidget(button)
+        self.save_button.setEnabled(not day_error and not warning and self._can_edit())
 
         lunch_start = values["lunch_start"]
         lunch_end = values["lunch_end"]
 
-        morning_slots = [
-            slot
-            for slot in slots
-            if slot.end_time <= lunch_start
-        ]
-
-        afternoon_slots = [
-            slot
-            for slot in slots
-            if slot.start_time >= lunch_end
-        ]
+        morning_slots, afternoon_slots = slots, []
+        summary = ""
+        if lunch_enabled:
+            morning_slots = [slot for slot in slots if slot.end_time <= lunch_start]
+            afternoon_slots = [slot for slot in slots if slot.start_time >= lunch_end]
+            summary = (f"{len(morning_slots)} before lunch  •  "
+                       f"{len(afternoon_slots)} after lunch  •  ")
+            self.lunch_preview_label.setText(
+                f"Lunch Break  •  {format_time(lunch_start)}–{format_time(lunch_end)}"
+            )
+        else:
+            self.lunch_preview_label.clear()
 
         teaching_minutes = (
             len(slots)
@@ -551,19 +598,9 @@ class ScheduleSettingsPage(QWidget):
         )
 
         self.slot_summary_label.setText(
-            f"{len(morning_slots)} before lunch"
-            f"  •  "
-            f"{len(afternoon_slots)} after lunch"
-            f"  •  "
-            f"{teaching_minutes} teaching minutes"
+            f"{summary}{teaching_minutes} teaching minutes"
             f"\nLast class ends at "
             f"{format_time(last_end)}"
-        )
-
-        self.lunch_preview_label.setText(
-            "Lunch Break  •  "
-            f"{format_time(lunch_start)}"
-            f"–{format_time(lunch_end)}"
         )
 
         self.render_slots(
@@ -597,6 +634,7 @@ class ScheduleSettingsPage(QWidget):
             widget = item.widget()
 
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
 
     def save_settings(self):

@@ -1,3 +1,5 @@
+from bulk_delete_ui import delete_drafts
+from row_selection import RowCheckboxes, restore_ids, selected_ids
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -127,7 +129,7 @@ class RoutinesPage(QWidget):
         self.table.setStyleSheet(TABLE_STYLE)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.checkboxes = RowCheckboxes(self.table)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.table.itemSelectionChanged.connect(self.update_actions)
@@ -262,9 +264,8 @@ class RoutinesPage(QWidget):
         self.refresh_routines()
 
     def selected_id(self):
-        row = self.table.currentRow()
-        item = self.table.item(row, 0) if row >= 0 else None
-        return item.data(Qt.ItemDataRole.UserRole) if item else None
+        ids = selected_ids(self.table)
+        return ids[0] if len(ids) == 1 else None
 
     def refresh_routines(self):
         acc = self._current_account
@@ -306,7 +307,7 @@ class RoutinesPage(QWidget):
                 plan.name, plan.academic_session, plan.status]
 
     def render_list(self):
-        selected_id = self.selected_id()
+        selection = set(selected_ids(self.table))
         matching = self.filters.matching_ids()
         rows = [(plan, self.row_values(plan)) for plan in self.plans.values()]
         rows = [(plan, values) for plan, values in rows if plan.id in matching]
@@ -329,8 +330,8 @@ class RoutinesPage(QWidget):
                         item.setForeground(QColor("#fbbf24"))
                 item.setData(Qt.ItemDataRole.UserRole, plan.id)
                 self.table.setItem(row, column, item)
-            if plan.id == selected_id:
-                self.table.selectRow(row)
+            self.checkboxes.add(row, plan.name)
+        restore_ids(self.table, selection)
         self.table.blockSignals(False)
         self.status.setText(f"{len(rows)} routine(s) shown. Select a row to continue.")
         self.filters.set_result_count(len(rows),len(self.filters.records),'routines')
@@ -356,13 +357,16 @@ class RoutinesPage(QWidget):
             self.delete_button.setEnabled(False)
             return
 
-        plan = self.plans.get(self.selected_id())
+        ids = selected_ids(self.table)
+        plan = self.plans.get(ids[0]) if len(ids) == 1 else None
         can_export = plan is not None and plan.semester_id is not None
         for button in (self.preview_button, self.print_button, self.pdf_button):
             button.setEnabled(can_export)
         editable = plan is not None and plan.status == "Draft"
         self.edit_button.setEnabled(editable)
-        self.delete_button.setEnabled(editable)
+        self.delete_button.setText(f"Delete Selected ({len(ids)})" if len(ids) > 1 else "Delete")
+        self.delete_button.setEnabled(bool(ids) and all(
+            key in self.plans and self.plans[key].status == "Draft" for key in ids))
 
     def current_plan(self, draft_only=False):
         plan_id = self.selected_id()
@@ -477,6 +481,13 @@ class RoutinesPage(QWidget):
             dialog.deleteLater()
 
     def delete_routine(self):
+        ids = selected_ids(self.table)
+        if len(ids) > 1:
+            if delete_drafts(self, self.plans, ids):
+                self.table.clearSelection()
+                self.refresh_routines()
+                self.status.setText(f"{len(ids)} Draft routines deleted.")
+            return
         plan = self.current_plan(draft_only=True)
         if plan is None:
             return
@@ -511,7 +522,7 @@ class RoutinesPage(QWidget):
         self.status.setText("The selected routine was deleted.")
 
 
-def create_routines_page() -> QWidget:
+def create_routines_page() -> RoutinesPage:
     return RoutinesPage()
 
 
@@ -906,7 +917,8 @@ def build_routine_pdf(snapshot):
     margin, top_margin, bottom_margin = 25, 18, 28
     working_days = snapshot.get("working_days", DEFAULT_WORKING_DAYS)
     columns = [(slot.start_time,"class",slot) for slot in snapshot["slots"]]
-    columns.append((snapshot["lunch_start"],"lunch",None))
+    if snapshot["lunch_start"] is not None:
+        columns.append((snapshot["lunch_start"],"lunch",None))
     columns.sort(key=lambda item:item[0])
 
     navy        = colors.HexColor("#12263d")

@@ -22,7 +22,6 @@ from responsive_ui import ResponsiveRow, prepare_page
 from batch_service import get_batches
 from course_offering_service import (
     create_course_offering,
-    delete_course_offering,
     get_course_offerings,
     update_course_offering,
 )
@@ -179,9 +178,6 @@ class CourseOfferingDataPage(QWidget):
         )
         self.offering_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        self.offering_table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
         )
 
         header = self.offering_table.horizontalHeader()
@@ -625,31 +621,11 @@ class CourseOfferingDataPage(QWidget):
             self.directory.refresh()
 
     def get_selected_offering(self):
-        rows = (
-            self.offering_table
-            .selectionModel()
-            .selectedRows()
-        )
-
-        if not rows:
-            QMessageBox.warning(
-                self,
-                "No Offering Selected",
-                "Select a Course Offering first.",
-            )
+        key = self.directory.selected_id()
+        if key is None:
+            QMessageBox.warning(self, "Select One Offering", "Select exactly one offering to edit.")
             return None
-
-        row = rows[0].row()
-        offering_id = int(
-            self.offering_table.item(
-                row,
-                0,
-            ).text()
-        )
-
-        return self.offering_records.get(
-            offering_id
-        )
+        return self.offering_records.get(int(key))
 
     def edit_selected_offering(self):
         offering = self.get_selected_offering()
@@ -701,60 +677,15 @@ class CourseOfferingDataPage(QWidget):
         )
 
     def delete_selected_offering(self):
-        offering = self.get_selected_offering()
-
-        if offering is None:
+        deleted = self.directory.delete_records(self.offering_records, (2, 4, 5))
+        if not deleted:
             return
-
-        course = self.course_records.get(
-            offering.course_id
-        )
-
-        course_name = (
-            course.full_code
-            if course
-            else f"ID {offering.course_id}"
-        )
-
-        answer = QMessageBox.question(
-            self,
-            "Delete Course Offering",
-            f"Delete offering '{course_name}'?",
-            QMessageBox.StandardButton.Yes
-            | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-
-        try:
-            delete_course_offering(
-                offering.id
-            )
-
-        except (ValueError,SQLAlchemyError) as error:
-            QMessageBox.warning(
-                self,
-                "Cannot Delete Offering",
-                str(error),
-            )
-            return
-
-        if (
-            self.selected_offering_id
-            == offering.id
-        ):
+        if self.selected_offering_id in deleted:
             self.reset_form()
-
         self.load_offerings()
         self.offerings_changed.emit()
-
-        QMessageBox.information(
-            self,
-            "Offering Deleted",
-            "Course Offering deleted successfully.",
-        )
+        message = "Offering deleted successfully." if len(deleted) == 1 else f"{len(deleted)} offerings deleted."
+        QMessageBox.information(self, "Deleted", message)
 
     def save_offering(self):
         semester_id = (

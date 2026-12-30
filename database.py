@@ -566,11 +566,36 @@ def migrate_teacher_accounts_table(connection, inspector):
 
 
 def migrate_schedule_settings(connection, inspector):
+    from sqlalchemy import MetaData
+    from models import ScheduleSettings
+
     if "schedule_settings" not in inspector.get_table_names():
         return
     columns = {column["name"] for column in inspector.get_columns("schedule_settings")}
-    if "working_days" not in columns:
-        connection.execute(text("ALTER TABLE schedule_settings ADD COLUMN working_days VARCHAR(120)"))
+    if "lunch_enabled" in columns:
+        if "working_days" not in columns:
+            connection.execute(text("ALTER TABLE schedule_settings ADD COLUMN working_days VARCHAR(120)"))
+        return
+
+    # SQLite cannot alter the old checks requiring a lunch inside every day.
+    # Copy the original columns verbatim. The new flag defaults to enabled.
+    table = ScheduleSettings.__table__
+    if columns - set(table.columns.keys()):
+        raise ValueError("Unexpected schedule settings columns. No settings were replaced.")
+    fields = ", ".join(column.name for column in table.columns if column.name in columns)
+    dependent_sql = connection.exec_driver_sql(
+        "SELECT sql FROM sqlite_master WHERE tbl_name='schedule_settings' "
+        "AND type IN ('trigger', 'index') AND sql IS NOT NULL"
+    ).scalars().all()
+    with connection.begin_nested():
+        table.to_metadata(MetaData(), name="schedule_settings_new").create(connection)
+        connection.exec_driver_sql(
+            f"INSERT INTO schedule_settings_new ({fields}) SELECT {fields} FROM schedule_settings"
+        )
+        connection.exec_driver_sql("DROP TABLE schedule_settings")
+        connection.exec_driver_sql("ALTER TABLE schedule_settings_new RENAME TO schedule_settings")
+        for statement in dependent_sql:
+            connection.exec_driver_sql(statement)
 
 
 def migrate_routine_teacher_guards(connection):
@@ -608,9 +633,18 @@ def migrate_academic_change_tracking(connection, inspector):
 
 def migrate_department_schedule_tables(connection):
     """Add optional department/current-semester preferences without backfills."""
-    from models import BatchScheduleTarget, DepartmentScheduleConfig
+    from models import (BatchLabPreference, BatchRoomPreference, BatchScheduleTarget,
+                        CourseRoomRequirement, DepartmentScheduleConfig)
     BatchScheduleTarget.__table__.create(connection, checkfirst=True)
     DepartmentScheduleConfig.__table__.create(connection, checkfirst=True)
+    BatchRoomPreference.__table__.create(connection, checkfirst=True)
+    BatchLabPreference.__table__.create(connection, checkfirst=True)
+    CourseRoomRequirement.__table__.create(connection, checkfirst=True)
+    inspector = inspect(connection)
+    if inspector.has_table('routine_entries') and not any(
+            c['name'] == 'room_override' for c in inspector.get_columns('routine_entries')):
+        connection.exec_driver_sql(
+            'ALTER TABLE routine_entries ADD COLUMN room_override BOOLEAN NOT NULL DEFAULT 0')
 
 
 def migrate_database():

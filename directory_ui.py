@@ -1,6 +1,6 @@
 """Shared directory presentation around each page's existing CRUD handlers."""
 from styles import themed_color
-from PySide6.QtCore import QEvent, QRectF, Qt
+from PySide6.QtCore import QEvent, QItemSelectionModel, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
@@ -16,6 +16,8 @@ from ui_components import action_button, icon_button, outline_icon
 from filter_toolbar import FilterToolbar
 from filter_records import DIRECTORY_FILTERS, catalog_records
 from department_service import get_departments
+from row_selection import RowCheckboxes, filter_rows, select_rows, selected_rows
+from bulk_delete_ui import confirm_delete
 
 
 class DirectoryDelegate(QStyledItemDelegate):
@@ -81,6 +83,7 @@ class DirectoryController(QWidget):
         self.name_column, self.category_column = name_column, category_column
         self._closing = False
         self._selection_id = None
+        self.checkboxes = RowCheckboxes(table)
         self._data_columns = table.columnCount()
         self._configured = False
         root = page.layout()
@@ -176,20 +179,39 @@ class DirectoryController(QWidget):
         if self.dialog.isVisible() and not self._closing:
             self.dialog.accept()
 
+    def selected_ids(self):
+        return [self.table.item(row, 0).text() for row in selected_rows(self.table)]
+
+    def delete_records(self, records, columns):
+        items = []
+        for row in selected_rows(self.table):
+            key = int(self.table.item(row, 0).text())
+            name = " · ".join(self.table.item(row, col).text().split("\n")[0] for col in columns)
+            items.append((records[key], f"#{key} · {name}"))
+        label = self.kind if len(items) == 1 else self.kind + "s"
+        if not confirm_delete(self.page, items, label):
+            return set()
+        self.table.clearSelection()
+        return {record.id for record, _ in items}
+
     def selected_id(self):
-        row = self.table.currentRow()
-        item = self.table.item(row,0) if row >= 0 else None
-        return item.text() if item and self.table.selectionModel().selectedRows() else None
+        ids = self.selected_ids()
+        return ids[0] if len(ids) == 1 else None
 
     def select_id(self, value):
+        # A page constructed before admin login can still have an empty
+        # filter catalog when selected programmatically before its first show.
+        if value is not None and not self.filters.records and self.table.rowCount():
+            self._refresh_filters()
         for row in range(self.table.rowCount()):
             item = self.table.item(row,0)
-            if item and item.text() == value:
-                self.table.selectRow(row)
+            if item and item.text() == value and not self.table.isRowHidden(row):
+                # A row action must target just this record even with Shift/Ctrl held.
+                flags = QItemSelectionModel.SelectionFlag
+                self.table.setCurrentCell(row, self.name_column, flags.ClearAndSelect | flags.Rows)
                 return
 
-    def refresh(self):
-        selection = getattr(self, '_reload_selection', self.selected_id())
+    def _refresh_filters(self):
         records = getattr(self.page, f'{self.kind.lower()}_records').values()
         references = {plural: list(getattr(self.page, f'{singular}_records', {}).values())
                       for plural, singular in (('departments','department'), ('batches','batch'),
@@ -198,6 +220,10 @@ class DirectoryController(QWidget):
             references['departments'] = get_departments()
         rows, labels = catalog_records(self.kind, records, **references)
         self.filters.set_records(rows, labels)
+
+    def refresh(self):
+        selection = getattr(self, '_reload_selection', self.selected_ids())
+        self._refresh_filters()
         if self.table.columnCount() == self._data_columns:
             self.table.insertColumn(self._data_columns)
         self.table.setHorizontalHeaderItem(self._data_columns, QTableWidgetItem('Actions'))
@@ -206,6 +232,7 @@ class DirectoryController(QWidget):
             header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
             for col in range(self._data_columns):
                 self.table.setColumnWidth(col, 64 if col==0 else (250 if col==self.name_column else 140))
+            self.table.resizeColumnToContents(self.checkboxes.column)
             self.table.setColumnWidth(self._data_columns,88)
             self.table.hideColumn(0)
             for column in {'Teacher':(6,7),'Course':(4,5,7),'Offering':(1,3)}.get(self.kind,()):
@@ -229,6 +256,7 @@ class DirectoryController(QWidget):
                 font = QFont(self.table.font())
                 font.setWeight(QFont.Weight.DemiBold)
                 name.setFont(font)
+            self.checkboxes.add(row, f'{self.kind} {name.text()}')
             controls = QWidget()
             controls.setStyleSheet('background: transparent;')
             layout = QHBoxLayout(controls)
@@ -238,23 +266,34 @@ class DirectoryController(QWidget):
             layout.addWidget(icon_button('edit',f'Edit {self.kind.lower()}',lambda _=False,k=key:self.edit_id(k)))
             layout.addWidget(icon_button('more',f'More {self.kind.lower()} actions',lambda _=False,k=key:self.menu(k)))
             self.table.setCellWidget(row,self._data_columns,controls)
-        self.select_id(selection)
         self.apply_filter()
+        if len(selection) == 1:
+            self.select_id(selection[0])
+        elif selection:
+            self._restore_rows(set(selection))
         self.fit_columns()
         if hasattr(self, '_reload_selection'):
             self.table.verticalScrollBar().setValue(self._reload_scroll)
             del self._reload_selection
 
     def capture_state(self):
-        self._reload_selection = self.selected_id()
+        self._reload_selection = self.selected_ids()
         self._reload_scroll = self.table.verticalScrollBar().value()
+        self.table.clearSelection()
+
+    def _restore_rows(self, ids):
+        select_rows(self.table, (row for row in range(self.table.rowCount())
+                                 if self.table.item(row, 0).text() in ids))
 
     def edit_id(self, key):
         self.select_id(key)
-        self.edit_selected()
+        if self.selected_id() == key:
+            self.edit_selected()
 
     def menu(self, key):
         self.select_id(key)
+        if self.selected_id() != key:
+            return
         menu = QMenu(self.table)
         menu.addAction(outline_icon('edit'),'Edit',self.edit_selected)
         menu.addAction(outline_icon('trash'),'Delete',self.delete)
@@ -264,22 +303,15 @@ class DirectoryController(QWidget):
 
     def apply_filter(self, *_):
         matching = self.filters.matching_ids()
-        visible = 0
-        for row in range(self.table.rowCount()):
-            item = self.table.item(row,0)
-            match = item is not None and int(item.text()) in matching
-            self.table.setRowHidden(row,not match)
-            visible += int(match)
+        visible = filter_rows(self.table, lambda item: int(item.text()) in matching)
         self.filters.set_result_count(visible, len(self.filters.records), f'{self.kind.lower()}s')
-        if self.table.currentRow() >= 0 and self.table.isRowHidden(self.table.currentRow()):
-            self.table.clearSelection()
         self._actions()
 
     def _actions(self):
-        row = self.table.currentRow()
-        enabled = self.selected_id() is not None and row>=0 and not self.table.isRowHidden(row)
-        self.page.edit_button.setEnabled(enabled)
-        self.page.delete_button.setEnabled(enabled)
+        count = len(self.selected_ids())
+        self.page.edit_button.setEnabled(count == 1)
+        self.page.delete_button.setEnabled(count > 0)
+        self.page.delete_button.setText(f'Delete Selected ({count})' if count else 'Delete Selected')
 
     def fit_columns(self):
         if not self._configured:

@@ -1,4 +1,6 @@
 from directory_ui import DirectoryController
+from sqlalchemy.exc import SQLAlchemyError
+from teacher_auth import AuthorizationError
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
@@ -21,6 +23,7 @@ from ui_components import AppButton as QPushButton
 from course_service import (
     create_course,
     delete_course,
+    preview_course_deletion,
     get_courses,
     update_course,
     get_course_short_name,
@@ -40,6 +43,8 @@ from styles import (
 
 class CourseDataPage(QWidget):
     courses_changed = Signal()
+    directory: DirectoryController
+    SELECT_COLUMN = 9
 
     def __init__(self):
         super().__init__()
@@ -178,9 +183,6 @@ class CourseDataPage(QWidget):
         self.course_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
-        self.course_table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
         self.course_table.setMinimumHeight(220)
         self.course_table.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
@@ -234,7 +236,7 @@ class CourseDataPage(QWidget):
         self.load_courses()
         DirectoryController(self, kind='Course', table=self.course_table, form=course_group,
                             reset=self.reset_form, edit=self.edit_selected_course, delete=self.delete_selected_course,
-                            name_column=3, category_column=8, description='Course titles, credits and teaching categories in one directory.')
+                            name_column=3, category_column=8, description='Check courses to delete them together. Use Shift-click to select a range.')
         prepare_page(self)
 
     def showEvent(self, event):
@@ -341,28 +343,16 @@ class CourseDataPage(QWidget):
             self.directory.refresh()
 
     def get_selected_course(self):
-        selected_rows = (
-            self.course_table
-            .selectionModel()
-            .selectedRows()
-        )
-
-        if not selected_rows:
+        course_id = self.directory.selected_id()
+        if course_id is None:
             QMessageBox.warning(
                 self,
-                "No Course Selected",
-                "Select a course from the table first.",
+                "Select One Course",
+                "Select exactly one course to edit.",
             )
             return None
 
-        row = selected_rows[0].row()
-        course_id = int(
-            self.course_table.item(row, 0).text()
-        )
-
-        course = self.course_records.get(
-            course_id
-        )
+        course = self.course_records.get(int(course_id))
 
         if course is None:
             QMessageBox.warning(
@@ -432,48 +422,115 @@ class CourseDataPage(QWidget):
         self.full_code_input.setFocus()
 
     def delete_selected_course(self):
-        course = self.get_selected_course()
-
-        if course is None:
-            return
-
-        answer = QMessageBox.question(
-            self,
-            "Delete Course",
-            (
-                f"Delete course "
-                f"'{course.full_code} - {course.title}'?"
-            ),
-            QMessageBox.StandardButton.Yes
-            | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-
-        if answer != QMessageBox.StandardButton.Yes:
+        ids = [int(key) for key in self.directory.selected_ids()]
+        if not ids:
             return
 
         try:
-            delete_course(course.id)
+            review = preview_course_deletion(ids)
+            for course in review.courses:
+                shown = self.course_records.get(course.id)
+                if shown is None or (course.department_id, course.full_code, course.title) != (
+                    shown.department_id, shown.full_code, shown.title
+                ):
+                    self.load_courses()
+                    raise ValueError("A selected course changed. Review your selection and try again.")
 
-        except ValueError as error:
+            if not self._confirm_course_deletion(review):
+                return
+
+            published = review.published
+            return_to_draft = False
+            if published:
+                target = review.courses[0].full_code if len(ids) == 1 else f"{len(ids)} courses"
+                return_to_draft = self._confirm_return_to_draft(target, published)
+                if not return_to_draft:
+                    return
+
+            delete_course(ids, confirmed=review, return_to_draft=return_to_draft)
+
+        except (ValueError, AuthorizationError) as error:
             QMessageBox.warning(
                 self,
                 "Cannot Delete Course",
                 str(error),
             )
             return
+        except SQLAlchemyError:
+            QMessageBox.warning(self, "Cannot Delete Course",
+                                "Could not access the database. Refresh the course list and try again.")
+            return
 
-        if self.selected_course_id == course.id:
+        self.course_table.clearSelection()
+        if self.selected_course_id in ids:
             self.reset_form()
 
         self.load_courses()
+        self.courses_changed.emit()
 
         QMessageBox.information(
             self,
-            "Course Deleted",
-            "Course deleted successfully.",
+            "Course Deleted" if len(ids) == 1 else "Courses Deleted",
+            "Course deleted successfully." if len(ids) == 1 else f"{len(ids)} courses deleted successfully.",
         )
-        self.courses_changed.emit()
+
+    def _confirm_course_deletion(self, review):
+        count = len(review.courses)
+        first = review.courses[0]
+        question = (f"Delete {first.full_code} — {first.title}?" if count == 1
+                    else f"Delete {count} selected courses?")
+        if count == 1 and not review.offerings:
+            return QMessageBox.question(
+                self, "Delete Course", question,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) == QMessageBox.StandardButton.Yes
+
+        details = (
+            f"Course offerings to delete across all semesters: {len(review.offerings)}\n"
+            f"Scheduled slots to remove: {len(review.slots)}\n"
+            f"Routines affected: {len(review.plans)}\n\n"
+            "Other courses and their slots will stay in place. This cannot be undone."
+        )
+        if review.published:
+            details += "\nYou will also need to confirm returning published routines to Draft."
+        names = ""
+        if count > 1:
+            names = "\n".join(
+                f"{self.department_codes.get(c.department_id, c.department_id)} · {c.full_code} — {c.title}"
+                for c in review.courses
+            )
+        action = "Delete Course" if count == 1 else f"Delete {count} Courses"
+        return self._confirm_deletion(question, details, "Continue" if review.published else action, names)
+
+    def _confirm_return_to_draft(self, target, published):
+        names = "\n".join(f"{p.name} ({p.academic_session})" for p in published)
+        label = "routine" if len(published) == 1 else "routines"
+        return self._confirm_deletion(
+            f"Return {len(published)} published {label} to Draft and delete {target}?",
+            "Teachers will lose access until you publish again.",
+            "Return to Draft and Delete", names,
+        )
+
+    def _confirm_deletion(self, question, details, action, names=""):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Delete Course")
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(question)
+        if names:
+            if len(names.splitlines()) > 5:
+                dialog.setDetailedText(names)
+                details += "\nSee Details for the full list."
+            else:
+                details += f"\n\n{names}"
+        dialog.setInformativeText(details)
+        confirm = dialog.addButton(action, QMessageBox.ButtonRole.DestructiveRole)
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        dialog.setEscapeButton(QMessageBox.StandardButton.Cancel)
+        dialog.exec()
+        return dialog.clickedButton() is confirm
 
     def save_course(self):
         department_id = (

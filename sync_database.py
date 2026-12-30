@@ -41,16 +41,26 @@ def apply_tracking(path, *, backup=True, finalize_schema=False):
                     raise ValueError('Existing foreign-key errors must be resolved before migration.')
                 tables = [row[0] for row in connection.exec_driver_sql(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name!='app_data_revision' ORDER BY name")]
+                # Compare the original fields even when the schedule migration
+                # adds a default or changes physical column order.
+                fields = {}
+                if finalize_schema:
+                    for table in ('schedule_settings', 'routine_entries'):
+                        if table in tables:
+                            fields[table] = ', '.join(
+                                connection.dialect.identifier_preparer.quote(c['name'])
+                                for c in inspect(connection).get_columns(table))
                 def snapshot():
                     # Values, including account hashes/photos, stay in memory;
                     # reports contain only counts and integrity results.
                     return {table:[tuple(row) for row in connection.exec_driver_sql(
-                        'SELECT * FROM "'+table.replace('"','""')+'" ORDER BY rowid').fetchall()] for table in tables}
+                        'SELECT '+fields.get(table, '*')+' FROM "'+table.replace('"','""')+'" ORDER BY rowid').fetchall()] for table in tables}
                 original = snapshot()
                 if finalize_schema:
-                    from database import migrate_department_schedule_tables, migrate_routine_teacher_guards
+                    from database import migrate_department_schedule_tables, migrate_routine_teacher_guards, migrate_schedule_settings
                     from models import Base
                     migrate_department_schedule_tables(connection)
+                    migrate_schedule_settings(connection, inspect(connection))
                     migrate_routine_teacher_guards(connection)
                     current = inspect(connection)
                     present = set(current.get_table_names())
@@ -117,7 +127,7 @@ def repair_timing(path, previous_duration, previous_break, *, backup=True):
                 raise ValueError('No saved timing settings exist to repair against.')
             slots, pause, lunch_start, lunch_end = _timing(session)
             source = generate_slots(settings.day_start, settings.day_end, previous_duration, previous_break,
-                                    settings.lunch_start, settings.lunch_end)
+                                    settings.lunch_start, settings.lunch_end, lunch_enabled=settings.lunch_enabled)
             validate_working_day_change(get_working_days(session), session)
             # Assert that repair changes only routine timestamps, modification
             # dates and the normal revision counter, including on a live DB.

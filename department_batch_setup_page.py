@@ -1,7 +1,8 @@
 import sys
 from datetime import date
-from sqlalchemy.exc import SQLAlchemyError
 from academic_hierarchy import AcademicHierarchy
+from bulk_delete_ui import confirm_delete
+from row_selection import selected_rows, select_rows
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
@@ -25,13 +26,11 @@ from responsive_ui import ResponsiveRow, CardLayout, ContentStack, prepare_page
 
 from batch_service import (
     create_batch,
-    delete_batch,
     get_batches,
     update_batch,
 )
 from department_service import (
     create_department,
-    delete_department,
     get_departments,
     update_department,
 )
@@ -39,7 +38,6 @@ from semester_service import (
     SEMESTER_NAMES,
     YEAR_NAMES,
     create_semester,
-    delete_semester,
     get_semesters,
     update_semester,
 )
@@ -309,7 +307,7 @@ class DepartmentBatchSetupPage(QWidget):
         self.table.verticalHeader().setDefaultSectionSize(38)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.doubleClicked.connect(self.edit_selected_item)
         self.table.itemSelectionChanged.connect(self._on_table_selection_changed)
 
@@ -743,13 +741,18 @@ class DepartmentBatchSetupPage(QWidget):
         self._populate_table()
 
     def _on_table_selection_changed(self):
-        selected_rows = self.table.selectionModel().selectedRows()
-        if not selected_rows:
-            self.selection_status_label.setText("Tip: Double-click any row to edit its record.")
+        rows = selected_rows(self.table)
+        count = len(rows)
+        self.btn_edit_selected.setEnabled(count == 1)
+        self.btn_delete_selected.setEnabled(count > 0)
+        self.btn_delete_selected.setText(f"Delete Selected ({count})" if count else "Delete Selected")
+        if count != 1:
+            self.selection_status_label.setText(
+                f"{count} records selected" if count else "Use Ctrl/Cmd or Shift to select multiple rows."
+            )
             return
 
-        row = selected_rows[0].row()
-        item = self.table.item(row, 0)
+        item = self.table.item(rows[0], 0)
         if not item:
             return
 
@@ -782,10 +785,8 @@ class DepartmentBatchSetupPage(QWidget):
     # ──────────────────────────────────────────────────────────────────────────
 
     def _populate_table(self):
-        selected = None
-        if self.table.currentRow() >= 0 and self.table.selectionModel().selectedRows():
-            item = self.table.item(self.table.currentRow(), 0)
-            selected = item.data(Qt.ItemDataRole.UserRole) if item else None
+        selected = set(self.selected_structure())
+        self.table.clearSelection()
         scroll = self.table.verticalScrollBar().value()
         # The shared hierarchy toolbar filters the complete model snapshot.
         # Keep all detailed rows available so Clear never depends on rendered rows.
@@ -954,11 +955,10 @@ class DepartmentBatchSetupPage(QWidget):
                     self.table.setItem(r_idx, c_idx, item)
 
         if selected:
-            for row in range(self.table.rowCount()):
-                data = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
-                if data and (data.get('type'), data.get('id')) == (selected.get('type'), selected.get('id')):
-                    self.table.selectRow(row)
-                    break
+            rows = [row for row in range(self.table.rowCount()) if self.structure_key(row) in selected]
+            if len(rows) == 1:
+                self.table.setCurrentCell(rows[0], 0)
+            select_rows(self.table, rows)
         self.table.verticalScrollBar().setValue(scroll)
         if hasattr(self,'hierarchy'):
             self.hierarchy.apply_filter()
@@ -967,222 +967,50 @@ class DepartmentBatchSetupPage(QWidget):
     # Edit / Delete Selected
     # ──────────────────────────────────────────────────────────────────────────
 
+    def structure_key(self, row):
+        data = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+        return data["type"], data["id"]
+
+    def selected_structure(self):
+        return [self.structure_key(row) for row in selected_rows(self.table)]
+
     def edit_selected_item(self):
-        selected_rows = self.table.selectionModel().selectedRows()
-        if not selected_rows:
-            QMessageBox.warning(self, "No Row Selected", "Please select a row from the table first.")
-            return
-
-        row = selected_rows[0].row()
-        item = self.table.item(row, 0)
-        if not item:
-            return
-
-        r_data = item.data(Qt.ItemDataRole.UserRole)
-        if not r_data:
-            return
-
-        item_type = r_data.get("type")
-
-        if item_type == "semester":
-            sem_id = r_data["sem_id"]
-            sem = self.semester_records.get(sem_id)
-            if not sem:
-                return
-
-            self._switch_form_mode(0)
-            self.editing_sem_id = sem.id
-
-            batch = self.batch_records.get(sem.batch_id)
-            if batch:
-                dept_idx = self.sem_form_dept_combo.findData(batch.department_id)
-                if dept_idx >= 0:
-                    self.sem_form_dept_combo.setCurrentIndex(dept_idx)
-                batch_idx = self.sem_form_batch_combo.findData(batch.id)
-                if batch_idx >= 0:
-                    self.sem_form_batch_combo.setCurrentIndex(batch_idx)
-
-            y_idx = self.year_combo.findData(sem.year_number)
-            if y_idx >= 0:
-                self.year_combo.setCurrentIndex(y_idx)
-
-            s_idx = self.sem_in_year_combo.findData(sem.semester_in_year)
-            if s_idx >= 0:
-                self.sem_in_year_combo.setCurrentIndex(s_idx)
-
-            self.save_sem_btn.setText("Update Semester")
-            self.cancel_sem_btn.setVisible(True)
-
-        elif item_type == "batch":
-            batch_id = r_data["batch_id"]
-            batch = self.batch_records.get(batch_id)
-            if not batch:
-                return
-
-            self._switch_form_mode(1)
-            self.editing_batch_id = batch.id
-
-            dept_idx = self.batch_form_dept_combo.findData(batch.department_id)
-            if dept_idx >= 0:
-                self.batch_form_dept_combo.setCurrentIndex(dept_idx)
-
-            self.batch_name_input.setText(batch.name)
-            self.batch_adm_input.setValue(batch.admission_year)
-            self.batch_sess_input.setValue(
-                batch.session_start_year if batch.session_start_year is not None else batch.admission_year
-            )
-
-            self.save_batch_btn.setText("Update Batch")
-            self.cancel_batch_btn.setVisible(True)
-            self.batch_name_input.setFocus()
-
-        elif item_type == "department":
-            dept_id = r_data["dept_id"]
-            dept = self.department_records.get(dept_id)
-            if not dept:
-                return
-
-            self._switch_form_mode(2)
-            self.editing_dept_id = dept.id
-            self.dept_name_input.setText(dept.name)
-            self.dept_code_input.setText(dept.code)
-
-            self.save_dept_btn.setText("Update Department")
-            self.cancel_dept_btn.setVisible(True)
-            self.dept_name_input.setFocus()
-
-        if hasattr(self, 'hierarchy'):
-            # Detailed-table editing reuses the same contextual inline editor.
-            self.hierarchy.active_editor = None
-            parent_id = r_data.get('batch_id') if item_type == 'semester' else r_data.get('dept_id')
-            key = r_data.get({'semester':'sem_id','batch':'batch_id','department':'dept_id'}[item_type])
-            self.hierarchy.open_editor(item_type, key, parent_id)
+        selection = self.selected_structure()
+        if len(selection) == 1:
+            kind, key = selection[0]
+            self.hierarchy.open_editor(kind, key)
 
     def delete_context(self, kind, key):
-        records = {'department':self.department_records, 'batch':self.batch_records, 'semester':self.semester_records}[kind]
-        record = records.get(key)
-        if record is None:
-            return
-        if QMessageBox.question(self, f'Delete {kind}', f'Delete {kind} "{record.name}"?',
-                               QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                               QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            {'department':delete_department,'batch':delete_batch,'semester':delete_semester}[kind](key)
-        except (ValueError, SQLAlchemyError) as error:
-            QMessageBox.warning(self, f'Cannot delete {kind}', str(error))
-            return
-        if hasattr(self, 'hierarchy') and self.hierarchy.selected_key == (kind,key):
-            self.hierarchy.close_editor()
-        self.load_all_data()
-        self.structure_changed.emit()
+        self.delete_structure([(kind, key)])
 
     def delete_selected_item(self):
-        selected_rows = self.table.selectionModel().selectedRows()
-        if not selected_rows:
-            QMessageBox.warning(self, "No Row Selected", "Please select a row from the table first.")
+        self.delete_structure(self.selected_structure())
+
+    def delete_structure(self, keys):
+        items = []
+        for kind, key in keys:
+            record = getattr(self, f"{kind}_records").get(key)
+            if record is None:
+                return
+            if kind == "department":
+                name = f"{record.code} · {record.name}"
+            else:
+                batch = record if kind == "batch" else self.batch_records[record.batch_id]
+                name = f"{self.department_records[batch.department_id].code} · {batch.name}"
+                if kind == "semester":
+                    name += f" · {record.name}"
+            items.append((record, f"{kind.title()} #{key} · {name}"))
+        label = keys[0][0].title() if len(keys) == 1 else "Records"
+        if not confirm_delete(self, items, label):
             return
-
-        row = selected_rows[0].row()
-        item = self.table.item(row, 0)
-        if not item:
-            return
-
-        r_data = item.data(Qt.ItemDataRole.UserRole)
-        if not r_data:
-            return
-
-        item_type = r_data.get("type")
-
-        if item_type == "semester":
-            sem_id = r_data["sem_id"]
-            sem = self.semester_records.get(sem_id)
-            if not sem:
-                return
-
-            ans = QMessageBox.question(
-                self,
-                "Delete Semester",
-                f"Delete semester '{sem.name}'?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
-
-            try:
-                delete_semester(sem_id)
-            except ValueError as e:
-                QMessageBox.warning(self, "Cannot Delete Semester", str(e))
-                return
-
-            if self.editing_sem_id == sem_id:
-                self.reset_semester_form()
-
-            self.load_all_data()
-            self.structure_changed.emit()
-            QMessageBox.information(self, "Deleted", "Semester deleted successfully.")
-
-        elif item_type == "batch":
-            batch_id = r_data["batch_id"]
-            batch = self.batch_records.get(batch_id)
-            if not batch:
-                return
-
-            ans = QMessageBox.question(
-                self,
-                "Delete Batch",
-                f"Delete batch '{batch.name}'?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
-
-            try:
-                delete_batch(batch_id)
-            except ValueError as e:
-                QMessageBox.warning(self, "Cannot Delete Batch", str(e))
-                return
-
-            if self.editing_batch_id == batch_id:
-                self.reset_batch_form()
-
-            self.load_all_data()
-            self.structure_changed.emit()
-            QMessageBox.information(self, "Deleted", f"Batch '{batch.name}' deleted successfully.")
-
-        elif item_type == "department":
-            dept_id = r_data["dept_id"]
-            dept = self.department_records.get(dept_id)
-            if not dept:
-                return
-
-            ans = QMessageBox.question(
-                self,
-                "Delete Department",
-                f"Delete department '{dept.code}'?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if ans != QMessageBox.StandardButton.Yes:
-                return
-
-            try:
-                delete_department(dept_id)
-            except (ValueError, Exception) as e:
-                msg = str(e)
-                if "IntegrityError" in type(e).__name__ or "FOREIGN KEY" in msg.upper():
-                    msg = "This department is being used by batches or other academic records and cannot be deleted."
-                QMessageBox.warning(self, "Cannot Delete Department", msg)
-                return
-
-            if self.editing_dept_id == dept_id:
-                self.reset_department_form()
-
-            self.load_all_data()
-            self.structure_changed.emit()
-            QMessageBox.information(self, "Deleted", f"Department '{dept.code}' deleted successfully.")
+        active = self.hierarchy.active_editor
+        if self.hierarchy.selected_key in keys or (
+            active and active[0] == "semester" and ("batch", active[2]) in keys
+        ):
+            self.hierarchy.close_editor()
+        self.table.clearSelection()
+        self.load_all_data()
+        self.structure_changed.emit()
 
     # ──────────────────────────────────────────────────────────────────────────
     # Save & Reset Operations

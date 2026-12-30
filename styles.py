@@ -34,6 +34,20 @@ SECTION_GAP = 20
 CARD_PADDING = 20
 CONTROL_GAP = 10
 
+def schedule_checkbox_style():
+    from config import ASSETS_DIR
+    check_path = (ASSETS_DIR/'checkmark-white.svg').as_posix().replace('"','\\"')
+    return f'''
+        QCheckBox {{ spacing: 8px; padding: 4px; border: 1px solid transparent; border-radius: 6px; }}
+        QCheckBox:focus {{ border-color: {ACCENT}; }}
+        QCheckBox::indicator {{ width: 18px; height: 18px; border: 1px solid {BORDER};
+            border-radius: 4px; background: {BG_INSET}; }}
+        QCheckBox::indicator:hover {{ border-color: {ACCENT}; }}
+        QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT};
+            image: url("{check_path}"); }}
+    '''
+
+
 APP_STYLE = f'''
 QWidget {{ background: {BG_BASE}; color: {TEXT}; font-size: 13px; }}
 QLabel {{ background: transparent; border: none; }}
