@@ -1,5 +1,22 @@
 # SSTU Prohor
 
+## Optional FastAPI backend
+
+Start the desktop app as usual. To also serve its local data over HTTP, run
+these commands from the project root in a separate terminal.
+
+```sh
+.venv/bin/python -m pip install -r requirements-api.txt
+.venv/bin/python -B -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Open the [API overview](http://127.0.0.1:8000/) to check server health and
+search endpoints. Visit [Swagger UI](http://127.0.0.1:8000/docs) and sign in using an existing
+Teacher Portal account. Both processes use the same SQLite file. Writes from
+the API affect the desktop data immediately. See [API setup and examples](docs/api.md).
+
+## Desktop features
+
 Academic Data uses expandable department and batch rows, with semester editors
 inside their batch. Search reveals matching records and their parent context;
 the Detailed table view retains the full academic data table. Teachers, Courses,

@@ -15,7 +15,14 @@ SQLite's data version. Duplicate notifications are combined; failed transactions
 do not publish an update. Existing selection, unsaved forms and drag protection
 remain in place. Refresh timing still depends on the event loop and OS delivery.
 
-## Cross-device backend: not connected yet
+## Local FastAPI integration
+
+The [optional HTTP service](api.md) runs separately and uses the same SQLite
+database as the desktop app under the same OS account. Its academic commits
+trigger the existing desktop file watcher. API clients can fetch the updated
+records with GET. The desktop continues to work when the HTTP service is stopped.
+
+## Cross-device sync
 
 Independent computers currently have independent local databases. The changes
 above do not replicate data between them. Supabase has been proposed as the

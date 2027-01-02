@@ -12,6 +12,8 @@ import os
 import re
 import secrets
 import sqlite3
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -802,8 +804,19 @@ class TeacherAuthManager:
             self._memory_conn = None
 
 
-# ── Process-wide active auth context & permission guards ──────────────────
+# Desktop background workers share the signed-in account. HTTP requests
+# override it only in their own execution context.
 _ACTIVE_ACCOUNT: Optional[TeacherAccount] = None
+_REQUEST_ACCOUNT: ContextVar[TeacherAccount] = ContextVar("request_account")
+
+
+@contextmanager
+def request_account(account: TeacherAccount):
+    token = _REQUEST_ACCOUNT.set(account)
+    try:
+        yield
+    finally:
+        _REQUEST_ACCOUNT.reset(token)
 
 
 def set_active_account(account: Optional[TeacherAccount]) -> None:
@@ -814,12 +827,12 @@ def set_active_account(account: Optional[TeacherAccount]) -> None:
 
 def get_active_account() -> Optional[TeacherAccount]:
     """Return the currently authenticated account, or None."""
-    return _ACTIVE_ACCOUNT
+    return _REQUEST_ACCOUNT.get(_ACTIVE_ACCOUNT)
 
 
 def require_authenticated(account: Optional[TeacherAccount] = None) -> TeacherAccount:
     """Ensure an active, authenticated account is present."""
-    acc = account if account is not None else _ACTIVE_ACCOUNT
+    acc = account if account is not None else get_active_account()
     if acc is None or not acc.is_active:
         raise AuthorizationError("Authentication is required for this action.")
     return acc

@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SSTU Prohor · API overview</title>
+<link rel="icon" href="/logo.svg">
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; color: #152f2b; background: #f5f8f7; font: 15px/1.55 system-ui, sans-serif }
+  header { background: white; border-bottom: 1px solid #dce6e2 }
+  main, nav { width: min(960px, 90%); margin: auto }
+  nav, .actions, .heading, .row { display: flex; align-items: center; gap: 14px }
+  nav { padding: 16px 0; font-size: 18px; letter-spacing: -.5px }
+  a { text-decoration: none; color: #006844 }
+  a:hover { text-decoration: underline }
+  #status { margin-left: auto; font-size: 13px; letter-spacing: 0; display: flex; align-items: center; gap: 9px }
+  #status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #d98929 }
+  #status.ok::before { background: #0b9864; box-shadow: 0 0 0 4px #dbf6eb }
+  section { margin: 38px 0; padding: clamp(24px,5vw,44px); background: #053f34; color: white; border-radius: 18px }
+  small { color: #f1ce81; font-size: 12px; font-weight: 700; letter-spacing: .13em }
+  h1 { margin: 8px 0; font-size: clamp(32px,5vw,46px); letter-spacing: -.05em; line-height: 1.2 }
+  p { color: #d3e9e1; margin: 12px 0 24px; max-width: 550px }
+  .actions { flex-wrap: wrap; gap: 10px }
+  .actions a { display: inline-block; padding: 10px 16px; color: white; border: 1px solid #72998d; border-radius: 8px; font-weight: 600; font-size: 14px }
+  .actions a:first-child { color: #064533; background: white; border-color: white }
+  .heading { justify-content: space-between; flex-wrap: wrap; margin-bottom: 16px }
+  h2 { margin: 0; font-size: 22px; letter-spacing: -.6px }
+  #count { color: #56716a; font-size: 14px; font-weight: 500; margin-left: 6px }
+  input { font: inherit; width: min(100%,300px); padding: 9px 14px; border-radius: 8px; border: 1px solid #c7d7d1 }
+  #routes { margin-bottom: 48px }
+  details { background: white; border: 1px solid #dce6e2; border-radius: 12px; margin-bottom: 12px; overflow: hidden }
+  summary { cursor: pointer; padding: 16px 20px; font-weight: 650 }
+  summary:hover, .row:hover { background: #f0f8f4 }
+  .row { border-top: 1px solid #e6eeea; padding: 14px 20px; font-size: 14px }
+  .row span { margin-left: auto; text-align: right; color: #516962 }
+  code { color: #183d33; overflow-wrap: anywhere }
+  b { font: bold 12px/2 ui-monospace, monospace; border-radius: 5px; min-width: 60px; text-align: center; color: #2254a5; background: #e9f1ff }
+  .post { background: #dcf6e9; color: #036845 }
+  .put { background: #fff1d6; color: #8b5400 }
+  .delete { background: #ffe9e8; color: #ab2c27 }
+  @media (max-width: 580px) {
+    nav { font-size: 16px; gap: 8px }
+    #status { font-size: 12px }
+    input { width: 100% }
+    .row { padding: 12px; gap: 10px }
+    .row span { display: none }
+  }
+</style>
+</head>
+<body>
+<header><nav>
+  <img src="/logo.svg" alt="" width="44" height="44">
+  <strong>SSTU Prohor</strong>
+  <a href="/health" id="status" role="status">Check health</a>
+</nav></header>
+<main>
+  <section>
+    <small>LOCAL SERVER &nbsp; / &nbsp; API V1</small>
+    <h1>SSTU Prohor API</h1>
+    <p>Explore academic data and class routines. In Swagger UI, sign in with your Teacher Portal account and use the access token to authorize requests.</p>
+    <div class="actions">
+      <a href="/docs">Open Swagger UI &nbsp; ↗</a>
+      <a href="/redoc">API reference</a>
+      <a href="/openapi.json">OpenAPI JSON</a>
+    </div>
+  </section>
+  <div class="heading">
+    <h2>Endpoints <span id="count"></span></h2>
+    <input type="search" id="search" placeholder="Filter by method or path" aria-label="Filter endpoints" disabled>
+  </div>
+  <div id="routes"><a href="/docs">Browse all endpoints in Swagger UI</a></div>
+</main>
+<script>
+const health = document.querySelector('#status');
+async function checkHealth() {
+  let ok = false;
+  try {
+    const response = await fetch('/health', {cache: 'no-store'});
+    ok = response.ok && (await response.json()).status === 'ok';
+  } catch {}
+  health.textContent = ok ? 'Server online' : 'Check connection';
+  health.classList.toggle('ok', ok);
+}
+checkHealth();
+setInterval(checkHealth, 30000);
+
+async function loadEndpoints() {
+  const response = await fetch('/openapi.json');
+  if (!response.ok) return;
+  const {paths} = await response.json();
+  const groups = new Map();
+  for (const [path, methods] of Object.entries(paths)) {
+    for (const [method, op] of Object.entries(methods)) {
+      const tag = op.tags?.[0] || 'System';
+      if (!groups.has(tag)) groups.set(tag, []);
+      groups.get(tag).push({path, method, op});
+    }
+  }
+  const input = document.querySelector('#search');
+  const routes = document.querySelector('#routes');
+  function draw() {
+    const query = input.value.trim().toLowerCase();
+    routes.replaceChildren();
+    let count = 0;
+    for (const [tag, items] of groups) {
+      const group = document.createElement('details');
+      group.open = Boolean(query) || tag === 'Account';
+      const title = document.createElement('summary');
+      group.append(title);
+      for (const {method, path, op} of items) {
+        if (![method, path, tag, op.summary].join(' ').toLowerCase().includes(query)) continue;
+        const row = document.createElement('a');
+        row.className = 'row';
+        row.href = '/docs#/' + encodeURIComponent(op.tags?.[0] || 'default') + '/' + op.operationId;
+        const badge = document.createElement('b');
+        badge.className = method;
+        badge.textContent = method.toUpperCase();
+        const url = document.createElement('code');
+        url.textContent = path;
+        const label = document.createElement('span');
+        label.textContent = op.summary;
+        row.append(badge, url, label);
+        group.append(row);
+        count++;
+      }
+      if (group.childElementCount > 1) {
+        title.textContent = tag + ' (' + (group.childElementCount - 1) + ')';
+        routes.append(group);
+      }
+    }
+    document.querySelector('#count').textContent = count;
+    if (!count) routes.textContent = 'No matching endpoints. Try another method or path.';
+  }
+  input.disabled = false;
+  input.addEventListener('input', draw);
+  draw();
+}
+loadEndpoints().catch(() => { document.querySelector('#routes').textContent = 'Could not load endpoints. Refresh to retry.'; });
+</script>
+</body>
+</html>
